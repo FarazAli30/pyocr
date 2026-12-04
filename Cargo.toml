@@ -1,0 +1,16 @@
+[package]
+name="pyocr"
+version="0.1.0"
+edition="2021"
+[lib]
+name="_core"
+crate-type=["cdylib"]
+[dependencies]
+pyo3={version="0.22",features=["extension-module","abi3-py38"]}
+ocrs={version="0.13.1",default-features=false,features=["rten"]}
+rten={version="0.26.0",default-features=false,features=["onnx_format","rten_format"]}
+[profile.release]
+lto=true
+opt-level=3
+codegen-units=1
+strip=true

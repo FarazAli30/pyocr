@@ -1,0 +1,1 @@
+Models: text-detection.rten, text-recognition.rten by Robert Knight (ocrs-models), CC-BY-SA-4.0, https://github.com/robertknight/ocrs-models. Downloaded unmodified at first use. Engine: ocrs (MIT/Apache-2.0).
