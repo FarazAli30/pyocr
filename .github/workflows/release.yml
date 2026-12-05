@@ -20,15 +20,14 @@ jobs:
         with: {name: 'w-${{ matrix.os }}', path: dist}
   android:
     runs-on: ubuntu-24.04
-    env:
-      PYO3_NO_PYTHON: '1'
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - {target: aarch64-linux-android, abi: arm64-v8a, tag: android_24_arm64_v8a, termux: linux_aarch64}
-          - {target: armv7-linux-androideabi, abi: armeabi-v7a, tag: android_24_armeabi_v7a, termux: linux_armv7l}
-          - {target: x86_64-linux-android, abi: x86_64, tag: android_24_x86_64}
-          - {target: i686-linux-android, abi: x86, tag: android_24_x86}
+          - {target: aarch64-linux-android, bits: 64, abi: arm64-v8a, tag: android_24_arm64_v8a, termux: linux_aarch64}
+          - {target: armv7-linux-androideabi, bits: 32, abi: armeabi-v7a, tag: android_24_armeabi_v7a, termux: linux_armv7l}
+          - {target: x86_64-linux-android, bits: 64, abi: x86_64, tag: android_24_x86_64}
+          - {target: i686-linux-android, bits: 32, abi: x86, tag: android_24_x86}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,6 +36,10 @@ jobs:
         with: {targets: '${{ matrix.target }}'}
       - uses: Swatinem/rust-cache@v2
         with: {key: '${{ matrix.target }}'}
+      - shell: bash
+        run: |
+          printf 'implementation=CPython\nversion=3.8\nshared=true\nabi3=true\nlib_name=python3.8\npointer_width=${{ matrix.bits }}\nsuppress_build_script_link_lines=true\n' > $RUNNER_TEMP/p.cfg
+          echo PYO3_CONFIG_FILE=$RUNNER_TEMP/p.cfg >> $GITHUB_ENV
       - run: cargo install cargo-ndk --locked && pip install wheel
       - shell: bash
         run: |
