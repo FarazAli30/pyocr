@@ -3,8 +3,8 @@ requires=["maturin>=1.5,<2"]
 build-backend="maturin"
 [project]
 name="pyocr"
-version="0.1.0"
-description="Rust-powered image OCR with structured output"
+version="0.2.0"
+description="Rust-powered image OCR with structured Markdown, CSV and JSON output"
 readme="README.md"
 requires-python=">=3.8"
 dependencies=["pillow>=10.1","numpy"]
@@ -13,3 +13,5 @@ pyocr="pyocr.cli:main"
 [tool.maturin]
 python-source="python"
 module-name="pyocr._core"
+[project.optional-dependencies]
+test=["pytest"]
