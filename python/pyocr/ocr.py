@@ -1,4 +1,5 @@
-import io,json as J
+import io,os,json as J
+from pathlib import Path
 from dataclasses import asdict
 import numpy as np
 from PIL import Image,ImageDraw,ImageOps
@@ -31,3 +32,16 @@ class OCR:
   im=img if isinstance(img,Image.Image) else Image.fromarray(img) if isinstance(img,np.ndarray) else Image.open(io.BytesIO(img) if isinstance(img,bytes) else img)
   im=ImageOps.exif_transpose(im).convert("RGB");w,h=im.size
   return Result([Word(t,tuple(round(v) for v in b)) for l in s.e.run(im.tobytes(),w,h) for t,b in l],im)
+_E={"text":"txt","txt":"txt","md":"md","markdown":"md","json":"json"}
+_o=None
+def run(img,fmt="text",out=None,save=True):
+ global _o
+ k=_E.get(str(fmt).lower())
+ if not k:raise ValueError("fmt: text|md|json")
+ _o=_o or OCR();r=_o(img)
+ s={"txt":r.text,"md":r.md(),"json":r.json(indent=1)}[k]
+ if save and isinstance(img,(str,os.PathLike)):
+  p=Path(out) if out else Path(img).with_suffix("."+k)
+  if p.is_dir():p=p/(Path(img).stem+"."+k)
+  p.write_text(s,encoding="utf-8")
+ return s
