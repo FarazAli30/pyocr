@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json as J
 import os
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -13,9 +15,11 @@ from statistics import median
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
+from . import cache as _cache
 from ._core import Engine
 from .layout import KV, Word, analyse, blocks_md, blocks_text, ents, estimate_skew, is_kv, split_word
-from .models import paths
+from .layout_model import Layout, Region
+from .models import layout_path, paths
 from .orient import text_score
 from .prep import deskew_image, expand_inputs, frames, mean_luma, normalise, open_image, projection_skew, rotate_cw
 
@@ -54,7 +58,7 @@ def annotate_ink(words, im):
     for w in words:
         x0, y0, x1, y1 = max(0, w.box[0]), max(0, w.box[1]), min(W, w.box[2]), min(H, w.box[3])
         if x1 > x0 and y1 > y0:
-            w.ink = float(ii[y1, x1] - ii[y0, x1] - ii[y1, x0] + ii[y0, x0]) / ((x1 - x0) * (y1 - y0))
+            w.ink = round(float(ii[y1, x1] - ii[y0, x1] - ii[y1, x0] + ii[y0, x0]) / ((x1 - x0) * (y1 - y0)), 4)
 
 
 class Result:
@@ -66,11 +70,17 @@ class Result:
     ``json()`` everything: words, lines, blocks, tables, key/values, entities
     """
 
-    def __init__(self, words, im, rotation=0, skew=0.0, fix_numbers=True):
-        self.words, self.im, self.size = words, im, im.size
-        annotate_ink(words, im)
+    def __init__(self, words, im, rotation=0, skew=0.0, fix_numbers=True, steps=None, size=None, loader=None, frame=0, regions=None, furniture="comment", layout="", figures="quote"):
+        self.words, self._im, self._loader = words, im, loader
+        self.size = im.size if im is not None else tuple(size)
+        self.steps, self.frame = list(steps or []), frame
+        if im is not None:
+            annotate_ink(words, im)
+        self.timing = {}
         self.rotation, self.skew = rotation, round(skew, 2)  # degrees clockwise applied to the input / measured tilt removed
-        self.blocks_, self.tables_ = analyse(words, fix_numbers)
+        self.regions, self.furniture_mode, self.layout, self.figures = list(regions or []), furniture, layout, figures
+        self.blocks_, self.tables_ = analyse(words, fix_numbers, self.regions or None)
+        self.furniture = [(b.role, b.text, b.box) for b in self.blocks_ if b.kind == "furniture"]
         self.elements = self.blocks_
         self.tables = [t.rows for t in self.tables_]
         self.corrections = [dict(c, table=i) for i, t in enumerate(self.tables_) for c in t.corrections]
@@ -78,10 +88,10 @@ class Result:
         for b in self.blocks_:
             if b.kind == "table":
                 self.lines += [("\t".join(r), b.box) for r in b.table.rows]
-            else:
+            elif b.kind != "furniture" or furniture == "keep":
                 self.lines += [(l.text, l.box) for l in b.lines]
-        self.text = blocks_text(self.blocks_)
-        self.blocks = [b.text.replace("\n", " ") if b.kind != "table" else "\n".join("\t".join(r) for r in b.table.rows) for b in self.blocks_]
+        self.text = blocks_text(self.blocks_, furniture, figures)
+        self.blocks = [b.text.replace("\n", " ") if b.kind != "table" else "\n".join("\t".join(r) for r in b.table.rows) for b in self.blocks_ if b.kind != "furniture" or furniture == "keep"]
         kv = {}
         for t, _ in self.lines:
             m = KV.match(t)
@@ -95,9 +105,27 @@ class Result:
         self.entities = ents(self.text)
         self.pages = [self]
 
+    @property
+    def im(self):
+        """The page as OCR saw it (rotated / straightened / scaled).  Restored on demand for cached results."""
+        if self._im is None:
+            if self._loader is None:
+                raise RuntimeError("page image is not available for this cached result; use cache=False")
+            self._im = self._loader()
+        return self._im
+
+    def _payload(self):
+        return {"frame": self.frame, "size": list(self.size), "rotation": self.rotation, "skew": self.skew, "steps": self.steps, "layout": self.layout,
+                "regions": [[g.role, g.label, g.score, list(g.box)] for g in self.regions],
+                "words": [[w.text, list(w.box), w.line, w.ink] for w in self.words]}
+
     # ---- formats
-    def md(self):
-        return blocks_md(self.blocks_)
+    def md(self, faithful=False, reflow=True, escape=True):
+        """Markdown.  ``faithful=True`` keeps every line break and character exactly as in ``text``
+        (only headings / lists / tables get their Markdown markers)."""
+        if faithful:
+            reflow = escape = False
+        return blocks_md(self.blocks_, reflow, escape, self.furniture_mode, self.figures)
 
     def csv(self, table=None):
         """CSV text.  ``table=i`` gives one table; default is all tables (blank line between them).
@@ -120,6 +148,8 @@ class Result:
                 d.update(rows=b.table.rows)
             else:
                 d.update(text=b.text)
+            if b.role:
+                d["role"] = b.role
             return d
 
         return {
@@ -129,6 +159,8 @@ class Result:
             "text": self.text,
             "blocks": self.blocks,
             "elements": [el(b) for b in self.blocks_],
+            "layout": self.layout,
+            "regions": [{"role": g.role, "label": g.label, "score": g.score, "box": list(g.box)} for g in self.regions],
             "lines": [{"text": t, "box": list(b)} for t, b in self.lines],
             "words": [asdict(w) for w in self.words],
             "tables": self.tables,
@@ -169,8 +201,8 @@ class Document:
     def tables(self):
         return [t for p in self.pages for t in p.tables]
 
-    def md(self):
-        return "\n\n---\n\n".join(p.md() for p in self.pages)
+    def md(self, **k):
+        return "\n\n---\n\n".join(p.md(**k) for p in self.pages)
 
     def csv(self, table=None):
         if table is not None:
@@ -202,14 +234,29 @@ class OCR:
     deskew       straighten slightly tilted pages
     fix_numbers  repair "38.500" -> "38,500" in table columns that otherwise use thousands commas
     max_side     larger images are scaled down to this many pixels on the long side
+    layout       layout model: "auto" (use one if found in the model folder), "doclaynet" | "publaynet" | "cdla", a .rten path, or None
+    figures      text found inside figures: "quote" (as a blockquote) or "skip" (only a <!-- figure --> marker)
+    furniture    page headers/footers in Markdown: "comment" (HTML comment), "strip" or "keep"
+    cache        remember results by image *content*: the same unchanged image is instant the second time
+                 (``PYOCR_CACHE=0`` turns it off globally; ``pyocr.cache_clear()`` empties it)
     """
 
-    def __init__(self, auto_rotate=True, deskew=True, fix_numbers=True, max_side=4000):
+    def __init__(self, auto_rotate=True, deskew=True, fix_numbers=True, max_side=4000, cache=True, layout="auto", layout_conf=0.25, furniture="comment", figures="quote"):
         self.e = Engine(*paths())
+        lp = layout_path(layout)
+        self.layout = Layout(lp, layout_conf) if lp else None
+        if furniture not in ("comment", "strip", "keep"):
+            raise ValueError("furniture must be comment | strip | keep")
+        if figures not in ("quote", "skip"):
+            raise ValueError("figures must be quote | skip")
+        self.furniture, self.figures = furniture, figures
         self.auto_rotate, self.deskew, self.fix_numbers, self.max_side = auto_rotate, deskew, fix_numbers, max_side
+        self.cache = bool(cache) and os.environ.get("PYOCR_CACHE", "1") != "0"
+        self._passes = 0
 
     # ---- engine passes
     def _pass(self, im):
+        self._passes += 1
         w, h = im.size
         raw = self.e.run(im.tobytes(), w, h)
         words = []
@@ -286,9 +333,13 @@ class OCR:
         return n >= 3 and p["q"] >= 0.9 and p["score"] / n >= 2.2
 
     def _page(self, im):
+        steps = []
         im = normalise(im, self.max_side)
         tall, n, th = self._probe(im)
-        im = self._rescale(im, th)
+        scaled = self._rescale(im, th)
+        if scaled.size != im.size:
+            steps.append(["resize", list(scaled.size)])
+        im = scaled
         # light-on-dark pages: compare against the inverted page
         if mean_luma(im) < 100:
             inv = ImageOps.invert(im)
@@ -296,9 +347,12 @@ class OCR:
             best = b if b["score"] > a["score"] * 1.05 else a
             if best is b:
                 im = inv
+                steps.append(["invert"])
         else:
             best = self._orient(im, tall, n)
         rot = best["rot"]
+        if rot:
+            steps.append(["rot", rot])
         cur = rotate_cw(im, rot)
         skew = 0.0
         if self.deskew:
@@ -311,20 +365,85 @@ class OCR:
                 cand = self._pass(deskew_image(cur, a))
                 if cand["score"] >= best["score"] * 0.97:
                     best, cur, skew = cand, cand["im"], skew + a
+                    steps.append(["deskew", a])
                 else:
                     break
-        return Result(best["words"], cur, rot, skew, self.fix_numbers)
+        regions = self.layout(cur) if self.layout else None
+        return Result(best["words"], cur, rot, skew, self.fix_numbers, steps, regions=regions, furniture=self.furniture, layout=self.layout.id if self.layout else "", figures=self.figures)
+
+    # ---- cache helpers
+    def _key(self, img, page):
+        """Content hash of the input + everything that changes what the engine returns.  None = not cacheable."""
+        h = hashlib.sha256()
+        if isinstance(img, (str, os.PathLike)):
+            p = Path(os.fspath(img))
+            if not p.is_file():
+                return None
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        elif isinstance(img, (bytes, bytearray, memoryview)):
+            h.update(bytes(img))
+        elif isinstance(img, Image.Image):
+            if getattr(img, "n_frames", 1) > 1:
+                return None
+            h.update(f"{img.mode}{img.size}".encode() + img.tobytes())
+        elif isinstance(img, np.ndarray):
+            h.update(f"{img.dtype}{img.shape}".encode() + np.ascontiguousarray(img).tobytes())
+        else:
+            return None
+        opts = f"{_cache.ENGINE_VERSION}|{_cache.models_id()}|{self.auto_rotate}|{self.deskew}|{self.max_side}|{page}|{self.layout.id if self.layout else '-'}"
+        h.update(opts.encode())
+        return h.hexdigest()
+
+    def _restore(self, pg, img):
+        """Rebuild a Result from cached words: no neural-network pass, only the (fast) layout step."""
+        words = [Word(t, tuple(b), ln, ink) for t, b, ln, ink in pg["words"]]
+        frame, steps, max_side = pg["frame"], pg["steps"], self.max_side
+
+        def loader():
+            im = normalise(frames(open_image(img))[frame], max_side)
+            for st in steps:
+                if st[0] == "resize":
+                    im = im.resize(tuple(st[1]), Image.LANCZOS if st[1][0] < im.width else Image.BICUBIC)
+                elif st[0] == "invert":
+                    im = ImageOps.invert(im)
+                elif st[0] == "rot":
+                    im = rotate_cw(im, st[1])
+                elif st[0] == "deskew":
+                    im = deskew_image(im, st[1])
+            return im
+
+        regions = [Region(role, label, sc, tuple(b)) for role, label, sc, b in pg.get("regions", [])]
+        return Result(words, None, pg["rotation"], pg["skew"], self.fix_numbers, steps, pg["size"], loader, frame, regions, self.furniture, pg.get("layout", ""), self.figures)
 
     # ---- public
-    def __call__(self, img, page=None):
+    def __call__(self, img, page=None, cache=None):
         """OCR one image.  Returns a :class:`Result`, or a :class:`Document` for multi-page files (TIFF, GIF).
 
-        ``page`` selects one frame (0-based) of a multi-page image."""
-        im = open_image(img)
-        fr = frames(im)
-        if page is not None:
-            fr = [fr[page]]
-        res = [self._page(f) for f in fr]
+        ``page`` selects one frame (0-based) of a multi-page image.  ``cache=False`` skips the result cache
+        for this call.  ``result.timing`` tells whether it came from the cache and how long it took."""
+        t0, p0 = time.perf_counter(), self._passes
+        if hasattr(img, "read") and not isinstance(img, Image.Image):
+            img = img.read()
+        use = self.cache if cache is None else bool(cache) and os.environ.get("PYOCR_CACHE", "1") != "0"
+        key = self._key(img, page) if use else None
+        pages = _cache.load(key) if key else None
+        hit = pages is not None
+        if hit:
+            res = [self._restore(pg, img) for pg in pages]
+        else:
+            fr = frames(open_image(img))
+            idx = [page] if page is not None else list(range(len(fr)))
+            res = []
+            for i in idx:
+                r = self._page(fr[i])
+                r.frame = i
+                res.append(r)
+            if key:
+                _cache.save(key, [r._payload() for r in res])
+        for r in res:
+            r.timing = {"cached": hit, "seconds": round(time.perf_counter() - t0, 3), "passes": self._passes - p0}
         return res[0] if len(res) == 1 else Document(res)
 
 
@@ -332,8 +451,8 @@ _o = None
 _EXT = {"txt": "txt", "md": "md", "json": "json", "csv": "csv"}
 
 
-def _render(r, k):
-    return {"txt": lambda: r.text, "md": r.md, "json": lambda: r.json(indent=1), "csv": r.csv}[k]()
+def _render(r, k, faithful=False):
+    return {"txt": lambda: r.text, "md": lambda: r.md(faithful=faithful), "json": lambda: r.json(indent=1), "csv": r.csv}[k]()
 
 
 def _dest(src, out, k, used, many):
@@ -358,8 +477,8 @@ def _dest(src, out, k, used, many):
     return o
 
 
-def _write(r, src, out, k, used, many):
-    s = _render(r, k)
+def _write(r, src, out, k, used, many, faithful=False):
+    s = _render(r, k, faithful)
     p = _dest(src, out, k, used, many)
     if p is None:
         return s, []
@@ -376,12 +495,13 @@ def _write(r, src, out, k, used, many):
     return s, written
 
 
-def run(img, fmt="text", out=None, save=True, ocr=None):
+def run(img, fmt="text", out=None, save=True, ocr=None, faithful=False, cache=None):
     """One-liner.
 
     img   a path, a folder, a glob (``"scans/*.png"``), a list of those, bytes, a PIL image or an array
     fmt   ``"text" | "md" | "json" | "csv"`` or a list of them
     out   folder or file to write to (default: next to the input).  Folders are created.
+    faithful  Markdown that keeps your exact line breaks and characters (no re-flowing / escaping)
     save  write files (only for path inputs).  Tables: ``x.csv``, or ``x_table1.csv`` ... for several.
 
     Returns the text for one image and one format; a dict ``{path: text}`` for several images,
@@ -404,12 +524,12 @@ def run(img, fmt="text", out=None, save=True, ocr=None):
         _o = o
     used, results = set(), {}
     for src in inputs:
-        r = o(src)
+        r = o(src, cache=cache)
         outs = {}
         for k in keys:
             if save and isinstance(src, (str, os.PathLike)):
-                outs[k], _ = _write(r, src, out, k, used, many)
+                outs[k], _ = _write(r, src, out, k, used, many, faithful)
             else:
-                outs[k] = _render(r, k)
+                outs[k] = _render(r, k, faithful)
         results[str(src) if isinstance(src, (str, os.PathLike)) else f"image{len(results) + 1}"] = outs[keys[0]] if len(keys) == 1 else outs
     return next(iter(results.values())) if not many else results

@@ -4,6 +4,7 @@
 //! oriented angle of every line and the x-extent of every character, so the
 //! Python layer can de-skew pages, split merged words (table cells) and keep
 //! the engine's own line grouping.
+mod layout;
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams, TextItem};
 use pyo3::{exceptions::PyRuntimeError as E, prelude::*};
 
@@ -110,5 +111,6 @@ fn ocrs_rect(r: &rten_imageproc::RotatedRect) -> (f32, f32, f32, f32) {
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<Engine>()
+    m.add_class::<Engine>()?;
+    m.add_class::<layout::LayoutEngine>()
 }

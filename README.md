@@ -1,6 +1,6 @@
 # pyocr
 
-Rust ([ocrs](https://github.com/robertknight/ocrs)) image OCR for Python. Latin alphabet.
+Rust ([ocrs](https://github.com/robertknight/ocrs) + [rten](https://github.com/robertknight/rten)) image OCR for Python. Latin alphabet.
 Structured output in **reading order**: headings, paragraphs, lists, **tables (Markdown + CSV)**, key-values, entities.
 
 ```python
@@ -12,10 +12,11 @@ ocr("scan.webp", "json", "out/")         # folders are created
 ocr("scan.png", ["md", "csv", "json"])   # several formats at once
 ocr("scans/")                            # every image in a folder  -> {path: text}
 ocr("scans/*.png", "md", "out/")         # globs and lists work too
+ocr("scan.png", "md", faithful=True)     # Markdown with your exact line breaks / characters (see below)
 ocr("scan.png", save=False)              # nothing written
 ```
 
-CLI: `pyocr scan.png -f md` · `pyocr "scans/*.jpg" -f md,csv -o out/` · `pyocr scan.png -d boxes.png`
+CLI: `pyocr scan.png -f md --faithful` · `pyocr "scans/*.jpg" -f md,csv -o out/` · `pyocr scan.png -d boxes.png`
 
 Advanced:
 
@@ -28,6 +29,61 @@ r.im         # the page as OCR saw it; every box (r.words, r.json()) is in *its*
 r.corrections  # every number the table repair changed (e.g. "$38.500" -> "$38,500")
 r.draw("o.png")
 ```
+
+### Markdown: structured vs faithful
+
+`r.md()` is *structured* Markdown: `#` headings, `- ` lists, `|` tables, and wrapped lines re-joined into one paragraph.
+So the raw `.md` text is not character-for-character the same as `r.text` (the content is). If you want the same line
+breaks as `r.text`, use `r.md(faithful=True)` / `ocr(img, "md", faithful=True)` / `pyocr img -f md --faithful`:
+only headings, lists and tables get Markdown markers; nothing is re-flowed or escaped.
+
+### Layout model (optional, recommended): route regions by class
+
+With a layout model, pyocr first asks *"what is on this page?"* and then formats each region by its class, instead of
+guessing from text coordinates alone:
+
+| Region | Output |
+|---|---|
+| Title / Section-header | `#` / `##` / `###` (title, then by text height) |
+| List-item | `- item` (wrapped lines joined) |
+| Table | only the words **inside the table box** go to the column parser, so prose can never merge into table columns; a title inside the box becomes an italic caption; wrapped cells are re-joined |
+| Text / Caption / Footnote | clean paragraphs (soft wraps re-joined, hard breaks kept); captions in *italics* |
+| Page-header / Page-footer | `<!-- page-header: ... -->` HTML comments (or stripped / kept: `furniture="comment" | "strip" | "keep"`), so they never break the reading order |
+| Picture | `<!-- figure -->` + the text inside it as a blockquote (`figures="skip"` for the marker only) |
+
+Reading order is computed over the regions, so multi-column pages read column by column. Words are matched to regions by
+overlap (a box that clips one word cannot tear a line apart); anything no region covers still goes through the rule-based
+path, so nothing is dropped. The layout runs on `r.im` (the upright, de-skewed page), and the regions are in `r.regions`
+and `r.json()`.
+
+**Models** (`.rten`, run by the same Rust engine, no extra dependency): `yolov8n-doclaynet.rten` (12 MB, 11 classes: **best,
+default**), `layout_publaynet.rten` (7 MB, 5 classes), `layout_cdla.rten` (7 MB, 10 classes). The family is detected from the
+file. Put the file in the model folder (`~/.cache/pyocr`, or `$PYOCR_HOME`) and `layout="auto"` finds it; or pass
+`OCR(layout="/path/model.rten")` / `layout="publaynet"` / `pyocr img --layout cdla`; `layout=None` (`--layout none`) turns it off.
+For auto-download, host the file (e.g. a GitHub release) and put its URL in `models.LAYOUT[...]["urls"]` (or `PYOCR_LAYOUT_URL`); the SHA-256 is verified.
+*Licence note:* YOLOv8 weights are AGPL-3.0 (Ultralytics); the PicoDet models are Apache-2.0. Check what that means for how you distribute them.
+
+### Cache: the same image is instant the second time
+
+Results are cached by the image's *content* (SHA-256 of the file) in one SQLite database (`~/.cache/pyocr/cache.sqlite3`),
+so an unchanged image is answered in milliseconds without running any model, even if you rename or move it. Change a single
+pixel, or change `auto_rotate` / `deskew` / `max_side` / the layout model, and it is recomputed. What is stored is the
+recognised words + layout regions (~5 KB per dense page, zlib-compressed), not the final text: text, Markdown, CSV and JSON
+are rebuilt from them, so output is identical to a fresh run, every output format shares one entry, and future layout
+improvements apply to old entries. One file (not one per image) keeps tens of thousands of entries cheap; it is
+pruned least-recently-used above `PYOCR_CACHE_MAX_MB` (default 256), safe for several processes, and a corrupt file is set aside.
+
+```python
+r = ocr.OCR()("scan.png"); r.timing      # {'cached': False, 'seconds': 6.0, 'passes': 4}
+r = ocr.OCR()("scan.png"); r.timing      # {'cached': True,  'seconds': 0.002, 'passes': 0}
+ocr("scan.png", cache=False)             # skip the cache for one call      (CLI: --no-cache)
+ocr.cache_info(); ocr.cache_clear()      # {'entries':..,'bytes':..}; delete everything (CLI: --clear-cache)
+```
+`PYOCR_CACHE=0` disables it globally.
+
+**First run slow?** Dense pages (hundreds of words) take seconds even on a desktop: that is the recognition model. `r.timing["passes"]`
+is the number of neural-network passes (1 for an upright page; extra ones for rotation, tilt, dark pages). For clean upright
+scans, `OCR(auto_rotate=False, deskew=False)` runs a single pass. Repeat runs are free (cache).
 
 Multi-page TIFF / animated GIF give a `Document` (`len(doc)`, `doc[0]`, same `.text/.md()/.csv()/.json()`).
 Accepts paths, bytes, file objects, PIL images and numpy arrays (RGB order) in any mode (RGBA, palette, 16-bit, CMYK ...).
@@ -53,5 +109,6 @@ Dev: `pip install maturin pytest && maturin develop --release && pytest`
 
 * Bordered tables are found by *text alignment*, not by ruling lines: columns closer than ~0.8 line-heights merge.
 * Long-text cells in a 2-3 column table can be mistaken for two-column prose (the table is then emitted as text).
+* The layout model is a detector: it can miss a heading or one list item (those lines fall back to the rule-based path) and it sees only what a 640 px thumbnail of the page shows.
 * Bullet inference needs 2+ lines; a single indented line stays a paragraph. Bold detection assumes dark text on light.
 * Latin alphabet only; no handwriting; no per-word confidence from the engine.

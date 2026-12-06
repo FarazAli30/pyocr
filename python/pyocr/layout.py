@@ -206,7 +206,8 @@ def _bands(rows_words, gmin):
     return bands
 
 
-def _build_table(run):
+def _build_table(run, strict=True):
+    """Lines -> Table.  ``strict=False`` is used when a layout model already said "this is a table"."""
     h = median(l.h for l in run)
     bands = _bands([l.words for l in run], max(0.8 * h, 6))
     if len(bands) < 2:
@@ -219,6 +220,19 @@ def _build_table(run):
             cells[k].append(w)
         rows.append([" ".join(w.text for w in c) for c in cells])
     cols = len(bands)
+    if not strict:  # a wrapped cell continues on the next line: first cell empty and the line sits right under the previous one
+        merged = [(rows[0], run[0])]
+        for r, l in zip(rows[1:], run[1:]):
+            prev_r, prev_l = merged[-1]
+            if not r[0] and any(r) and l.box[1] - prev_l.box[3] < 0.35 * h:
+                for i, c in enumerate(r):
+                    if c:
+                        prev_r[i] = (prev_r[i] + " " + c).strip()
+                merged[-1] = (prev_r, Line(prev_l.words + l.words))
+            else:
+                merged.append((r, l))
+        rows = [m[0] for m in merged]
+        return Table(rows, union(l.box for l in run)) if len(rows) >= 2 and cols >= 2 else None
     filled = sum(1 for r in rows for c in r if c)
     if len(rows) < 2 or filled / (len(rows) * cols) < 0.5:
         return None
@@ -232,26 +246,27 @@ def _build_table(run):
     return Table(rows, union(l.box for l in run))
 
 
-_NUM_COMMA = re.compile(r"^[^\d]*\d{1,3}(,\d{3})+(\.\d+)?[^\d]*$")
-_NUM_DOT3 = re.compile(r"^([^\d]*\d{1,3})\.(\d{3})([^\d]*)$")
+_NUM_COMMA = re.compile(r"^[^\d]*[1-9]\d{0,2}(,\d{3})+(\.\d+)?[^\d]*$")
+_NUM_DOT3 = re.compile(r"^([^\d]*[1-9]\d{0,2})\.(\d{3})([^\d]*)$")  # leading digit 1-9: "0.762" can never be a thousands number
 
 
 def fix_numbers(table):
     """Repair the model's habit of reading the thousands comma as a dot ("$38.500" in a column of "$45,000").
 
-    A cell is only touched when (a) its column otherwise uses comma-thousands, or (b) it is a $ / £ / ¥ / ₹ amount
-    (a currency with three decimals is essentially never real).  Euro amounts are left alone: "€1.250" is
-    perfectly valid in many locales.
-    """
+    Deliberately conservative, because wrongly "fixing" a real 3-decimal measurement (1.905) would corrupt data.
+    A cell is only changed when (a) at least as many cells of its column already use comma-thousands as cells that
+    look like dot-thousands, or (b) it is a $ / £ / ¥ / ₹ amount (three decimals in a currency are essentially never real).
+    Euro amounts are left alone: "€1.250" is perfectly valid in many locales.  Every change is logged in ``corrections``."""
     n = max(len(r) for r in table.rows)
     for c in range(n):
         col = [r[c] for r in table.rows if c < len(r)]
-        comma = any(_NUM_COMMA.match(x) for x in col)
+        comma = sum(1 for x in col if _NUM_COMMA.match(x))
+        dots = sum(1 for x in col if _NUM_DOT3.match(x) and "," not in x)
         for ri, r in enumerate(table.rows):
             if c >= len(r) or "," in r[c]:
                 continue
             m = _NUM_DOT3.match(r[c])
-            if m and (comma or re.search(r"[$£¥₹]", m.group(1))):
+            if m and ((comma >= 1 and comma >= dots) or re.search(r"[$£¥₹]", m.group(1))):
                 fixed = f"{m.group(1)},{m.group(2)}{m.group(3)}"
                 table.corrections.append({"row": ri, "col": c, "from": r[c], "to": fixed})
                 r[c] = fixed
@@ -305,6 +320,7 @@ class Item:
     words: list = field(default_factory=list)
     h: float = 0.0
     table: Table = None
+    block: object = None  # a ready-made Block (layout regions)
 
     @property
     def text(self):
@@ -371,6 +387,8 @@ class Block:
     table: Table = None
     box: tuple = None
     text: str = ""  # reflowed text
+    fixed: bool = False  # built from a layout region: never re-classified by the heuristics
+    role: str = ""  # layout role: caption | footnote | formula | page_header | page_footer | figure ...
 
 
 def _reflow(lines, H, right=None):
@@ -407,7 +425,7 @@ def _infer_bullets(blocks, items):
     H = median(i.h for i in lines)
 
     def candidate(b):
-        if b.kind != "paragraph" or len(b.lines) < 2 or any(is_kv(l.text) for l in b.lines):
+        if b.kind != "paragraph" or b.fixed or len(b.lines) < 2 or any(is_kv(l.text) for l in b.lines):
             return False
         xs = [l.box[0] for l in b.lines]
         if max(xs) - min(xs) > 0.45 * H:
@@ -417,7 +435,7 @@ def _infer_bullets(blocks, items):
         return right is None or all(l.box[2] - l.box[0] <= 0.8 * (right - median(xs) + 1) for l in b.lines)
 
     cands = [b for b in blocks if candidate(b)]
-    ref = sorted(l.box[0] for b in blocks if b not in cands and b.kind != "table" for l in b.lines)
+    ref = sorted(l.box[0] for b in blocks if b not in cands and b.kind not in ("table", "figure", "furniture") for l in b.lines)
     if len(ref) < 2:
         return blocks
     clusters, cur = [], [ref[0]]
@@ -454,6 +472,10 @@ def build_blocks(items, body_h, body_ink=0.0):
         blocks.append(cur)
 
     for it in items:
+        if it.kind == "block":
+            blocks.append(it.block)
+            cur = prev = None
+            continue
         if it.kind == "table":
             blocks.append(Block("table", table=it.table, box=it.box))
             cur = prev = None
@@ -478,6 +500,9 @@ def build_blocks(items, body_h, body_ink=0.0):
     # headings: clearly larger type, or a short bold line
     out = []
     for b in blocks:
+        if b.fixed:
+            out.append(b)
+            continue
         if b.kind == "table":
             b.text = "\n".join("\t".join(r) for r in b.table.rows)
             out.append(b)
@@ -517,9 +542,7 @@ def build_blocks(items, body_h, body_ink=0.0):
     merged = []
     for b in out:
         if b.kind == "list":
-            mk0 = list_marker(b.lines[0].text)
-            kind = mk0[0] if mk0 else "bullet"
-            if merged and merged[-1].kind == "list" and merged[-1].ordered == (kind == "ordered"):
+            if merged and merged[-1].kind == "list" and merged[-1].ordered == b.ordered:
                 merged[-1].lines += b.lines
                 merged[-1].items += b.items
                 merged[-1].box = union([merged[-1].box, b.box])
@@ -528,7 +551,7 @@ def build_blocks(items, body_h, body_ink=0.0):
         merged.append(b)
     final = []
     for b in merged:
-        if b.kind == "list" and len(b.lines) < 2 and all((list_marker(l.text) or ("",))[0] == "maybe" for l in b.lines):
+        if b.kind == "list" and not b.fixed and len(b.lines) < 2 and all((list_marker(l.text) or ("",))[0] == "maybe" for l in b.lines):
             b.kind = "paragraph"
             b.items = []
             b.text = "\n".join(_reflow(b.lines, max(l.h for l in b.lines)))
@@ -536,28 +559,172 @@ def build_blocks(items, body_h, body_ink=0.0):
     return final
 
 
-def analyse(words, do_fix_numbers=True):
-    """words -> (blocks in reading order, tables)."""
+# --------------------------------------------------------------------------- layout regions
+
+
+def _inside(box, r):
+    """Fraction of ``box`` that lies inside region box ``r``."""
+    iw = min(box[2], r[2]) - max(box[0], r[0])
+    ih = min(box[3], r[3]) - max(box[1], r[1])
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    return iw * ih / max(1, (box[2] - box[0]) * (box[3] - box[1]))
+
+
+def assign_regions(words, regions):
+    """Give every line segment to the layout region that contains most of it (>= 50 %); the rest stays unassigned.
+
+    Done per *segment* (not per word) so a box that clips one word off a line cannot tear the line apart."""
+    per = [[] for _ in regions]
+    rest = []
+    for l in group_lines(words):
+        for seg in split_segments(l, 2.0):
+            box = union(w.box for w in seg)
+            best, key = None, None
+            for k, r in enumerate(regions):
+                f = _inside(box, r.box)
+                if f >= 0.5:
+                    kk = (-round(f * 20), (r.box[2] - r.box[0]) * (r.box[3] - r.box[1]))  # most contained, then smallest region
+                    if key is None or kk < key:
+                        best, key = k, kk
+            (per[best] if best is not None else rest).extend(seg)
+    return per, rest
+
+
+def _item_lines(words):
+    return [Item(l.box, "line", l.words, l.h) for l in group_lines(words)]
+
+
+def _split_paragraphs(lines, body_h):
+    paras, cur = [], [lines[0]]
+    for prev, nxt in zip(lines, lines[1:]):
+        ref = max(body_h, min(prev.h, nxt.h))
+        pitch = (nxt.box[1] + nxt.box[3]) / 2 - (prev.box[1] + prev.box[3]) / 2
+        if pitch > 2.2 * ref:
+            paras.append(cur)
+            cur = []
+        cur.append(nxt)
+    paras.append(cur)
+    return paras
+
+
+def _join_lines(lines):
+    """Soft-wrapped lines of ONE item -> a single string (de-hyphenated)."""
+    out = lines[0].text
+    for l in lines[1:]:
+        out = out[:-1] + l.text if out.endswith("-") and len(out) > 1 and out[-2].isalpha() and l.text[:1].islower() else out + " " + l.text
+    return out
+
+
+def _text_blocks(lines, body_h, role, right=None):
+    out = []
+    for para in _split_paragraphs(lines, body_h):
+        H = max(l.h for l in para)
+        out.append(Block("paragraph", lines=para, text="\n".join(_reflow(para, H, right)), box=union(l.box for l in para), fixed=True, role=role))
+    return out
+
+
+def region_blocks(role, words, region, body_h, fix, right=None):
+    """One layout region + the words in it -> ready-made blocks (fixed=True)."""
+    if not words:
+        return [Block("figure", box=region.box, fixed=True, role="figure")] if role == "figure" else []
+    lines = _item_lines(words)
+    box = union(l.box for l in lines)
+    mk = dict(fixed=True, role=role)
+    if role == "figure":
+        return [Block("figure", lines=lines, text="\n".join(l.text for l in lines), box=region.box, **mk)]
+    if role in ("page_header", "page_footer"):
+        return [Block("furniture", lines=lines, text=" ".join(l.text for l in lines), box=box, **mk)]
+    if role == "table":
+        rows_l = group_lines(words)
+        idx = [i for i, l in enumerate(rows_l) if len(split_segments(l, 1.25)) >= 2]
+        t = None
+        if len(idx) >= 2:
+            lo, hi = idx[0], idx[-1]
+            t = _build_table(rows_l[lo:hi + 1], strict=False)  # columns come from the tabular rows only
+        if t:
+            if fix:
+                fix_numbers(t)
+            # a title / note inside the table box is a caption, not a table row
+            conv = lambda ls: [Item(l.box, "line", l.words, l.h) for l in ls]
+            before = _text_blocks(conv(rows_l[:lo]), body_h, "caption") if lo else []
+            after = _text_blocks(conv(rows_l[hi + 1:]), body_h, "caption") if hi + 1 < len(rows_l) else []
+            tb = Block("table", table=t, box=t.box, text="\n".join("\t".join(r) for r in t.rows), **mk)
+            return before + [tb] + after
+        role = "text"  # not tabular after all: treat as prose
+        mk["role"] = "text"
+    if role in ("title", "section_header"):
+        htxt = " ".join(l.text for l in lines)
+        if role == "section_header" and (is_kv(htxt) or len(htxt) > 160):  # a form line / a paragraph, not a heading
+            return _text_blocks(lines, body_h, "text", right)
+        ratio = median(w.h for l in lines for w in l.words) / body_h
+        level = 1 if role == "title" else (1 if ratio >= 1.7 else 2 if ratio >= 1.3 else 3)
+        return [Block("heading", lines=lines, level=level, text=" ".join(l.text for l in lines), box=box, **mk)]
+    if role in ("list_item", "list"):
+        parts = [lines] if role == "list_item" else [[l] for l in lines]
+        if role == "list":  # a whole list in one box: soft-wrapped lines belong to one item
+            right = max(l.box[2] for l in lines)
+            H = median(l.h for l in lines)
+            parts, cur = [], [lines[0]]
+            for prev, nxt in zip(lines, lines[1:]):
+                if prev.box[2] >= right - 2.5 * H and not list_marker(nxt.text):  # soft-wrapped continuation of the same item
+                    cur.append(nxt)
+                else:
+                    parts.append(cur)
+                    cur = [nxt]
+            parts.append(cur)
+        items, ordered = [], False
+        for ls in parts:
+            t = _join_lines(ls)
+            m = list_marker(t)
+            if m and m[0] in ("ordered", "bullet"):
+                ordered = ordered or m[0] == "ordered"
+                t = m[2]
+            items.append(t)
+        return [Block("list", lines=lines, items=items, ordered=ordered, text="\n".join(items), box=box, **mk)]
+    return _text_blocks(lines, body_h, role, right)  # text / caption / footnote / formula
+
+
+def analyse(words, do_fix_numbers=True, regions=None):
+    """words (+ optional layout regions) -> (blocks in reading order, tables in reading order).
+
+    With regions, every region becomes a block according to its class (heading / list / table / paragraph / figure / page
+    header...).  Lines the layout model did not cover are still handled by the rule-based path."""
     if not words:
         return [], []
-    lines = group_lines(words)
     body_h = median(w.h for w in words)
-    tables = find_tables(lines, do_fix_numbers)
-    used = set()
-    for t in tables:
-        used |= t.line_ids
-    items = []
-    for i, l in enumerate(lines):
-        if i in used:
-            continue
-        for seg in split_segments(l, 2.0):
-            items.append(Item(union(w.box for w in seg), "line", seg, l.h))
-    for t in tables:
-        items.append(Item(t.box, "table", table=t))
-    H = median(l.h for l in lines)
-    ordered = xy_cut(items, H)
     body_ink = median(w.ink for w in words)
-    return build_blocks(ordered, body_h, body_ink), tables
+    items, rest = [], words
+    if regions:
+        per, rest = assign_regions(words, regions)
+        prose = [g.box for g in regions if g.role in ("text", "list_item", "caption", "footnote")]
+
+        def column_right(box):
+            """Right margin of the text column this region sits in (from neighbouring prose regions): a line that stops
+            well short of it ended on purpose.  Without it, a tight box around a few short lines would look 'full'."""
+            w = box[2] - box[0]
+            r = [b[2] for b in prose if min(box[2], b[2]) - max(box[0], b[0]) >= 0.5 * w]
+            return max(r) if r else None
+
+        for r, ws in zip(regions, per):
+            for b in region_blocks(r.role, ws, r, body_h, do_fix_numbers, column_right(r.box)):
+                items.append(Item(b.box, "block", block=b))
+    if rest:
+        lines = group_lines(rest)
+        used = set()
+        found = find_tables(lines, do_fix_numbers)
+        for t in found:
+            used |= t.line_ids
+        for i, l in enumerate(lines):
+            if i in used:
+                continue
+            for seg in split_segments(l, 2.0):
+                items.append(Item(union(w.box for w in seg), "line", seg, l.h))
+        for t in found:
+            items.append(Item(t.box, "table", table=t))
+    H = median(l.h for l in group_lines(words))
+    blocks = build_blocks(xy_cut(items, H), body_h, body_ink)
+    return blocks, [b.table for b in blocks if b.kind == "table"]
 
 
 # --------------------------------------------------------------------------- output helpers
@@ -573,33 +740,57 @@ def md_escape(s, table=False, lead=True):
     return re.sub(r"^(\s*)([#>+\-]|\d+[.)])(\s|$)", r"\1\\\2\3", s) if lead else s
 
 
-def table_md(rows):
+def table_md(rows, escape=True):
     n = max(len(r) for r in rows)
     rows = [r + [""] * (n - len(r)) for r in rows]
-    f = lambda r: "| " + " | ".join(md_escape(c, True) for c in r) + " |"
+    cell = (lambda c: md_escape(c, True, lead=False)) if escape else (lambda c: c.replace("|", "\\|"))  # a pipe would break the table
+    f = lambda r: "| " + " | ".join(cell(c) for c in r) + " |"
     return "\n".join([f(rows[0]), "| " + " | ".join(["---"] * n) + " |"] + [f(r) for r in rows[1:]])
 
 
-def blocks_md(blocks):
+def blocks_md(blocks, reflow=True, escape=True, furniture="comment", figures="quote"):
+    """Markdown for the blocks.
+
+    reflow=False keeps every line break exactly as printed in ``text`` (no re-joining of wrapped lines);
+    escape=False leaves characters like * _ < > untouched.  ``faithful`` output = both off.
+    furniture: page headers / footers as an HTML ``comment`` (default), ``strip``ped or ``keep``t as text."""
+    esc = (lambda t, **k: md_escape(t, **k)) if escape else (lambda t, **k: t)
     parts = []
     for b in blocks:
         if b.kind == "heading":
-            parts.append("#" * b.level + " " + md_escape(b.text, lead=False))
+            parts.append("#" * b.level + " " + esc(b.text, lead=False))
         elif b.kind == "table":
-            parts.append(table_md(b.table.rows))
+            parts.append(table_md(b.table.rows, escape))
         elif b.kind == "list":
-            parts.append("\n".join((f"{i}. " if b.ordered else "- ") + md_escape(t, lead=False) for i, t in enumerate(b.items, 1)))
+            parts.append("\n".join((f"{i}. " if b.ordered else "- ") + esc(t, lead=False) for i, t in enumerate(b.items, 1)))
+        elif b.kind == "furniture":
+            if furniture == "comment":
+                parts.append(f"<!-- {b.role.replace('_', '-')}: " + b.text.replace("--", "- -") + " -->")
+            elif furniture == "keep":
+                parts.append(esc(b.text))
+        elif b.kind == "figure":
+            parts.append("<!-- figure -->" + ("\n\n" + "\n".join("> " + esc(l.text) for l in b.lines) if b.lines and figures == "quote" else ""))
         else:
-            parts.append("  \n".join(md_escape(t) for t in b.text.split("\n")))
+            lines = b.text.split("\n") if reflow else [l.text for l in b.lines]
+            t = "  \n".join(esc(x) for x in lines)
+            if b.role == "caption" and escape and "*" not in t:  # captions in italics (not in faithful mode)
+                t = "*" + " ".join(esc(x) for x in b.text.split("\n")) + "*"
+            parts.append(t)
     return "\n\n".join(parts)
 
 
-def blocks_text(blocks):
+def blocks_text(blocks, furniture="comment", figures="quote"):
     parts = []
     for b in blocks:
         if b.kind == "list":
             parts.append("\n".join((f"{i}. " if b.ordered else "- ") + t for i, t in enumerate(b.items, 1)))
-        elif b.kind in ("paragraph",):
+        elif b.kind == "furniture":
+            if furniture == "keep":
+                parts.append(b.text)
+        elif b.kind == "figure":
+            if b.text and figures == "quote":
+                parts.append(b.text)
+        elif b.kind == "paragraph":
             parts.append("\n".join(l.text for l in b.lines))
         else:
             parts.append(b.text)

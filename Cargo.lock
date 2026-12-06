@@ -220,12 +220,13 @@ dependencies = [
 
 [[package]]
 name = "pyocr"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ocrs",
  "pyo3",
  "rten",
  "rten-imageproc",
+ "rten-tensor",
 ]
 
 [[package]]

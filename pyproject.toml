@@ -3,7 +3,7 @@ requires=["maturin>=1.5,<2"]
 build-backend="maturin"
 [project]
 name="pyocr"
-version="0.2.0"
+version="0.4.0"
 description="Rust-powered image OCR with structured Markdown, CSV and JSON output"
 readme="README.md"
 requires-python=">=3.8"
