@@ -1,6 +1,6 @@
 # pyocr
 
-Rust ([ocrs](https://github.com/robertknight/ocrs) + [rten](https://github.com/robertknight/rten)) image OCR for Python. Latin alphabet.
+Rust ([ocrs](https://github.com/robertknight/ocrs) + [rten](https://github.com/robertknight/rten)) image OCR for Python. Latin alphabet, plus Arabic / Urdu / Sindhi (right-to-left).
 Structured output in **reading order**: headings, paragraphs, lists, **tables (Markdown + CSV)**, key-values, entities.
 
 ```python
@@ -36,6 +36,42 @@ r.draw("o.png")
 So the raw `.md` text is not character-for-character the same as `r.text` (the content is). If you want the same line
 breaks as `r.text`, use `r.md(faithful=True)` / `ocr(img, "md", faithful=True)` / `pyocr img -f md --faithful`:
 only headings, lists and tables get Markdown markers; nothing is re-flowed or escaped.
+
+### Languages: Arabic, Urdu, Sindhi (right-to-left)
+
+```python
+ocr("scan.png", "md", lang="ar")                 # Arabic     (also "ur" Urdu, "sd" Sindhi, "fa" Persian: experimental)
+ocr("scans/", "csv", "./out", lang="sd", digits="ascii")
+r = ocr.OCR(lang="ur")("page.jpg")               # Result: .text .md() .csv() .json() as usual
+```
+CLI: `pyocr scan.png -f md --lang ar` (`--digits ascii` turns Arabic-Indic / Persian digits into 0-9). A list such as `lang=["ar", "en"]` works too.
+
+One ~8 MB `.rten` model reads all of them (the PP-OCRv5 Arabic recogniser, fine-tuned for Sindhi / Urdu / Latin-in-Arabic; recipe in
+`scripts/finetune`). Put `arabic_rec_v5.rten` in the model folder (`~/.cache/pyocr`), or pass `OCR(lang="ar", rec_model="/path/model.rten")`.
+`python scripts/convert_arabic_model.py` rebuilds the *base* model from the public ONNX (no Sindhi tuning).
+
+What "right-to-left support" means here: the model reads characters in visual order, so every word is converted to **logical order**
+(numbers, Latin words, `INV-2024-0042`, emails and `1,250.50` keep their left-to-right order); words in a line, lines in a column and
+**columns on the page are read right to left**; tables get the **first column on the right** (CSV and Markdown follow reading order);
+paragraphs re-wrap against the left margin; Urdu / Sindhi letters the model confuses with Arabic ones (`ك ي ه` vs `ک ی ہ`, `ڪ`) are normalised per language;
+orientation (90/180/270), tilt, dark pages, grids, caching and the layout model work as for Latin text. CSV files get a BOM only when they contain non-ASCII text (Excel needs it).
+
+Measured on **sentences rendered in fonts** (never on real scans, so treat as optimistic; CER = character error rate, lower is better):
+
+| | original model | shipped model |
+|---|---|---|
+| Arabic (Naskh / Sans) | 0.000 | **0.000** |
+| Arabic + English words, codes, numbers | 0.006 | **0.000** |
+| Urdu, Naskh-style fonts | 0.158 | **0.011** |
+| Sindhi, Naskh / Sans fonts | 0.159 / 0.099 | **0.035 / 0.023** |
+| Sindhi, a font the model never saw | 0.292 | **0.062** |
+| Sindhi, highly calligraphic (Amiri) | 0.400 | **0.188** |
+| **Urdu in Nastaliq** (the usual newspaper / book style) | ~0.4 | **~0.4: not supported** |
+
+Limits worth knowing: Nastaliq Urdu is poorly recognised; calligraphic Arabic faces are worse than the clean ones; handwriting is not supported; the
+bidi handling covers the cases that matter for OCR lines (not full UAX #9: nested embeddings, explicit marks); Hebrew is not supported; Persian
+uses the same model but has not been evaluated; the sentences used for the Sindhi / Urdu tests were written by the maintainers of this repo, not
+by native editors, and real scanned Sindhi has not been tested.  Markdown has no text-direction syntax: `<div dir="rtl">` is not added (most viewers pick the direction from the first strong letter).
 
 ### Layout model (optional, recommended): route regions by class
 
@@ -111,4 +147,4 @@ Dev: `pip install maturin pytest && maturin develop --release && pytest`
 * Long-text cells in a 2-3 column table can be mistaken for two-column prose (the table is then emitted as text).
 * The layout model is a detector: it can miss a heading or one list item (those lines fall back to the rule-based path) and it sees only what a 640 px thumbnail of the page shows.
 * Bullet inference needs 2+ lines; a single indented line stays a paragraph. Bold detection assumes dark text on light.
-* Latin alphabet only; no handwriting; no per-word confidence from the engine.
+* Latin alphabet by default (Arabic / Urdu / Sindhi with `lang=`); no handwriting; no per-word confidence from the engine.

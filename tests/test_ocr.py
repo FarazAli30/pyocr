@@ -168,3 +168,37 @@ def test_sqlite_cache_roundtrip_and_prune(tmp_path, monkeypatch):
     assert cache.load("a" * 64) is None
     cache.save("a" * 64, [{"ok": 1}])
     assert cache.load("a" * 64) == [{"ok": 1}]
+
+
+# ---------------------------------------------------------------- output paths and CSV encoding
+def test_relative_out_is_resolved_against_the_input_folder(tmp_path, monkeypatch):
+    from pyocr.ocr import _base_dir, _resolve_out
+    folder = tmp_path / "excle"
+    folder.mkdir()
+    img = folder / "a.png"
+    page().save(img)
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)                                    # the process is NOT in the input folder
+    assert _base_dir(str(folder), [img]) == folder.resolve()        # folder input -> that folder
+    assert _base_dir(str(img), [img]) == folder.resolve()           # file input   -> its folder
+    assert _resolve_out("./out", folder) == str(folder / "out")
+    assert _resolve_out("./", folder) == str(folder) + "/"
+    assert _resolve_out("out/", folder).endswith("/")
+    assert _resolve_out(str(tmp_path / "abs"), folder) == str(tmp_path / "abs")      # absolute is untouched
+    ocr(str(folder), "csv", "./out")
+    assert (folder / "out" / "a.csv").exists() and list(elsewhere.iterdir()) == []
+    ocr(str(img), "md", "./")
+    assert (folder / "a.md").exists()
+    ocr(str(img), "text", "deep/er")
+    assert (folder / "deep" / "er" / "a.txt").exists()
+
+
+def test_csv_has_no_bom_unless_the_text_needs_it(tmp_path):
+    from pyocr.ocr import _csv_encoding
+    assert _csv_encoding("a,b\n1,2\n") == "utf-8"
+    assert _csv_encoding("a,b\n€1,\u0627\u0644\n") == "utf-8-sig"
+    img = tmp_path / "t.png"
+    page().save(img)
+    ocr(img, "csv")
+    assert not (tmp_path / "t.csv").read_bytes().startswith(b"\xef\xbb\xbf")

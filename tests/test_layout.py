@@ -158,3 +158,65 @@ def test_short_lines_in_a_text_box_are_not_merged_when_column_is_wider():
     regions = [R("text", 30, 90, 900, 125), R("text", 70, 290, 300, 355)]
     md = blocks_md(analyse(words, regions=regions)[0])
     assert "Expand the warehouse  \nHire two managers" in md
+
+
+# ---------------------------------------------------------------- grids, spreadsheet chrome, value repairs
+from pyocr.grid import Grid
+from pyocr.layout import clean_grid_rows, repair_table, group_lines
+
+
+def test_grid_cells_come_from_the_lines_and_chrome_is_dropped():
+    # an Excel-like grid: x lines at 25,125,225,325 ; y lines at 60,80,100,120,140 ; letters above, numbers to the left
+    g = Grid([25.0, 125.0, 225.0, 325.0], [60.0, 80.0, 100.0, 120.0, 140.0])
+    ws = []
+    for i, ch in enumerate("ABC"):
+        ws.append(W(ch, 70 + i * 100, 42, 10, 14))                       # column letters (chrome, above the lattice)
+    for r in range(1, 5):
+        ws.append(W(str(r), 8, 60 + (r - 1) * 20 + 3, 10, 14))           # row numbers (chrome, left of the lattice)
+    rows = [["Name", "Role", "Price"], ["Ann", "Dev", "70"], ["Bo", "QA", "5"], ["Cy", "PM", "12"]]
+    for r, row in enumerate(rows):
+        for c, t in enumerate(row):
+            x = 30 + c * 100 if t != rows[r][-1] or c < 2 else 305 - 10 * len(t)   # last column right-aligned
+            ws.append(W(t, x, 62 + r * 20, 9 * len(t), 14))
+    blocks, tables = analyse(ws, grids=[g], size=(400, 200))
+    assert tables[0].rows == rows                                         # exact cells, right-aligned numbers in the right column
+    assert all(w.text not in "ABC" for b in blocks for l in b.lines for w in l.words)  # chrome gone from the text flow too
+
+
+def test_clean_grid_rows_removes_empty_columns_and_spreadsheet_chrome():
+    rows = [["", "A", "B", "C", ""], ["1", "x", "y", "z", ""], ["2", "p", "q", "r", ""], ["3", "m", "n", "o", ""], ["", "", "", "", ""]]
+    assert clean_grid_rows(rows) == [["x", "y", "z"], ["p", "q", "r"], ["m", "n", "o"]]
+
+
+def test_left_aligned_header_over_right_aligned_numbers_is_one_column():
+    ws = (L("Item", 40, 100) + L("Price", 300, 100)
+          + L("Pen", 40, 140) + L("70", 360, 140, ch=11)
+          + L("Bag", 40, 180) + L("5", 380, 180, ch=11)
+          + L("Ink", 40, 220) + L("12", 360, 220, ch=11))
+    t = find_tables(group_lines(ws))[0]
+    assert [len(r) for r in t.rows] == [2, 2, 2, 2] and t.rows[1] == ["Pen", "70"]
+
+
+def test_repairs_ids_numbers_and_labels_without_inventing_data():
+    rows = [["ID", "Category", "Size", "Qty", "Note"],
+            ["P001", "Chocolates", "Small", "70", "a"], ["PO02", "Drinks", "Big", "5O", "b"], ["P003", "Chips", "Small", "54", "c"],
+            ["POO4", "Choclates", "Medium", "63", "d"], ["P005", "Chips", "Big", "31", "e"], ["P006", "Jelly", "Big", "55", "f"],
+            ["P007", "Jelly", "Medim", "24", "g"], ["P008", "Drinks", "Small", "25", "h"]]
+    t = Table([r[:] for r in rows], (0, 0, 1, 1))
+    repair_table(t)
+    col = lambda c: [r[c] for r in t.rows[1:]]
+    assert col(0) == ["P001", "P002", "P003", "P004", "P005", "P006", "P007", "P008"]       # O -> 0 in IDs
+    assert col(3)[1] == "50"                                                                # 5O -> 50 in a numeric column
+    assert col(1)[3] == "Chocolates" and col(2)[6] == "Medium"                              # one-letter misreads of repeated labels
+    assert {c["kind"] for c in t.corrections} == {"id", "digit", "label"}
+
+
+def test_label_repair_never_swaps_ties_and_skips_unique_columns():
+    tie = Table([["Item"], ["Jelly"], ["Jellv"], ["Chips"], ["Chips"], ["Drinks"], ["Drinks"]], (0, 0, 1, 1))
+    repair_table(tie)
+    assert [r[0] for r in tie.rows[1:3]] == ["Jelly", "Jellv"]                              # ambiguous: left alone (no swap)
+    names = Table([["Name"], ["Sushant"], ["Sushanta"], ["Rajni"], ["Rajan"], ["Geeta"]], (0, 0, 1, 1))
+    repair_table(names)
+    assert [r[0] for r in names.rows[1:]] == ["Sushant", "Sushanta", "Rajni", "Rajan", "Geeta"]  # unique values = names: untouched
+    only_text = Table([["a", "b"], ["x", "y"], ["q", "r"], ["m", "n"], ["k", "j"]], (0, 0, 1, 1))
+    repair_table(only_text)                                                                  # columns without IDs/numbers must not crash
