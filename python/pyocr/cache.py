@@ -23,7 +23,7 @@ from pathlib import Path
 
 from .models import M
 
-ENGINE_VERSION = "3"  # bump whenever the words / regions / rotation / scaling a page produces could change
+ENGINE_VERSION = "5"  # bump whenever the words / regions / rotation / scaling a page produces could change
 DB_NAME = "cache.sqlite3"
 
 

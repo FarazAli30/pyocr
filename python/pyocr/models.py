@@ -115,3 +115,28 @@ def _get_layout(name, d, must):
     if must:
         raise FileNotFoundError(f"layout model {info['file']} not found in {d}" + (("\n  " + "\n  ".join(errors)) if errors else " (copy it there, or pass layout='/path/to/model.rten')"))
     return None
+
+
+# ---------------------------------------------------------------- Arabic-script recogniser (Arabic, Urdu, Sindhi, Persian)
+REC_FILE = "arabic_rec_v5.rten"
+REC_SHA256 = "b396dd9a9f8ac8b6c1ec3492d37e7cf73ba608de41690a6e28dc6498b28b1026"  # the fine-tuned model shipped with this release (see scripts/finetune)
+
+
+def rec_path(spec=None):
+    """The Arabic-script recognition model (PP-OCRv5 Arabic mobile, converted to .rten, ~8 MB).
+
+    Looked up in: ``spec`` (a path), ``$PYOCR_REC``, then the model folder.  Rebuild it from the public ONNX with
+    ``scripts/convert_arabic_model.py`` if you do not have the file."""
+    if spec and Path(os.fspath(spec)).is_file():
+        return str(spec)
+    env = os.environ.get("PYOCR_REC")
+    if env and Path(env).is_file():
+        return env
+    f = home() / REC_FILE
+    if f.exists():
+        return str(f)
+    raise FileNotFoundError(
+        f"Arabic-script model {REC_FILE} not found in {home()}.\n"
+        "  Copy it there, or pass OCR(lang='ar', rec_model='/path/arabic_rec_v5.rten'),\n"
+        "  or build it: python scripts/convert_arabic_model.py   (downloads the public ONNX and converts it)"
+    )

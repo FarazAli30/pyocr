@@ -17,13 +17,22 @@ from PIL import Image, ImageDraw, ImageOps
 
 from . import cache as _cache
 from ._core import Engine
-from .layout import KV, Word, analyse, blocks_md, blocks_text, ents, estimate_skew, is_kv, split_word
+from .layout import KV, Word, analyse, group_lines, split_segments, union, blocks_md, blocks_text, ents, estimate_skew, is_kv, split_word
+from .grid import Grid, find_grids
 from .layout_model import Layout, Region
-from .models import layout_path, paths
+from . import langs as _langs
+from .models import layout_path, paths, rec_path
+from .recog_model import Recognizer
 from .orient import text_score
 from .prep import deskew_image, expand_inputs, frames, mean_luma, normalise, open_image, projection_skew, rotate_cw
 
 FORMATS = {"text": "txt", "txt": "txt", "md": "md", "markdown": "md", "json": "json", "csv": "csv"}
+
+
+def _csv_encoding(text):
+    """Plain UTF-8 for ASCII-only CSVs (pandas / scripts see clean headers); UTF-8 with BOM only when there is non-ASCII
+    text (accents, €, Arabic ...), because Excel needs the BOM to read those correctly."""
+    return "utf-8" if text.isascii() else "utf-8-sig"
 
 
 def _csv_text(rows):
@@ -70,7 +79,7 @@ class Result:
     ``json()`` everything: words, lines, blocks, tables, key/values, entities
     """
 
-    def __init__(self, words, im, rotation=0, skew=0.0, fix_numbers=True, steps=None, size=None, loader=None, frame=0, regions=None, furniture="comment", layout="", figures="quote"):
+    def __init__(self, words, im, rotation=0, skew=0.0, fix_numbers=True, steps=None, size=None, loader=None, frame=0, regions=None, furniture="comment", layout="", figures="quote", grids=None):
         self.words, self._im, self._loader = words, im, loader
         self.size = im.size if im is not None else tuple(size)
         self.steps, self.frame = list(steps or []), frame
@@ -78,8 +87,8 @@ class Result:
             annotate_ink(words, im)
         self.timing = {}
         self.rotation, self.skew = rotation, round(skew, 2)  # degrees clockwise applied to the input / measured tilt removed
-        self.regions, self.furniture_mode, self.layout, self.figures = list(regions or []), furniture, layout, figures
-        self.blocks_, self.tables_ = analyse(words, fix_numbers, self.regions or None)
+        self.regions, self.furniture_mode, self.layout, self.figures, self.grids = list(regions or []), furniture, layout, figures, list(grids or [])
+        self.blocks_, self.tables_ = analyse(words, fix_numbers, self.regions or None, self.grids or None, self.size)
         self.furniture = [(b.role, b.text, b.box) for b in self.blocks_ if b.kind == "furniture"]
         self.elements = self.blocks_
         self.tables = [t.rows for t in self.tables_]
@@ -117,7 +126,8 @@ class Result:
     def _payload(self):
         return {"frame": self.frame, "size": list(self.size), "rotation": self.rotation, "skew": self.skew, "steps": self.steps, "layout": self.layout,
                 "regions": [[g.role, g.label, g.score, list(g.box)] for g in self.regions],
-                "words": [[w.text, list(w.box), w.line, w.ink] for w in self.words]}
+                "grids": [[g.xs, g.ys] for g in self.grids],
+                "words": [[w.text, list(w.box), w.line, w.ink, int(w.rtl)] for w in self.words]}
 
     # ---- formats
     def md(self, faithful=False, reflow=True, escape=True):
@@ -160,6 +170,7 @@ class Result:
             "blocks": self.blocks,
             "elements": [el(b) for b in self.blocks_],
             "layout": self.layout,
+            "grids": [{"xs": g.xs, "ys": g.ys} for g in self.grids],
             "regions": [{"role": g.role, "label": g.label, "score": g.score, "box": list(g.box)} for g in self.regions],
             "lines": [{"text": t, "box": list(b)} for t, b in self.lines],
             "words": [asdict(w) for w in self.words],
@@ -233,6 +244,9 @@ class OCR:
     auto_rotate  detect pages that are sideways / upside-down (90/180/270) and fix them
     deskew       straighten slightly tilted pages
     fix_numbers  repair "38.500" -> "38,500" in table columns that otherwise use thousands commas
+    lang         "en" (default, Latin) or an Arabic-script language: "ar", "ur", "sd", "fa" (a list like ["ar", "en"] works too)
+    digits       "keep" the digits as recognised, or "ascii" (convert Arabic-Indic / Persian digits to 0-9)
+    rec_model    path of the Arabic-script .rten model (default: the model folder)
     max_side     larger images are scaled down to this many pixels on the long side
     layout       layout model: "auto" (use one if found in the model folder), "doclaynet" | "publaynet" | "cdla", a .rten path, or None
     figures      text found inside figures: "quote" (as a blockquote) or "skip" (only a <!-- figure --> marker)
@@ -241,8 +255,14 @@ class OCR:
                  (``PYOCR_CACHE=0`` turns it off globally; ``pyocr.cache_clear()`` empties it)
     """
 
-    def __init__(self, auto_rotate=True, deskew=True, fix_numbers=True, max_side=4000, cache=True, layout="auto", layout_conf=0.25, furniture="comment", figures="quote"):
+    def __init__(self, auto_rotate=True, deskew=True, fix_numbers=True, max_side=4000, cache=True, layout="auto", layout_conf=0.25, furniture="comment", figures="quote", lang="en", digits="keep", rec_model=None):
         self.e = Engine(*paths())
+        codes = [_langs.get(c) for c in ([lang] if isinstance(lang, str) else list(lang))]
+        self.lang = next((l for l in codes if l.code in _langs.ARABIC_SCRIPT), codes[0])  # the Arabic-script model also reads Latin text and digits
+        if digits not in ("keep", "ascii"):
+            raise ValueError("digits must be keep | ascii")
+        self.digits = digits
+        self.rec = Recognizer(rec_path(rec_model)) if self.lang.code in _langs.ARABIC_SCRIPT else None
         lp = layout_path(layout)
         self.layout = Layout(lp, layout_conf) if lp else None
         if furniture not in ("comment", "strip", "keep"):
@@ -255,7 +275,86 @@ class OCR:
         self._passes = 0
 
     # ---- engine passes
+    CHUNK_ASPECT = float(os.environ.get("PYOCR_REC_ASPECT", "7.0"))  # max width / height of one recognition crop
+
+    @staticmethod
+    def _rec_lines(boxes):
+        """Group word boxes into text lines by vertical OVERLAP.  (Centre distance fails for Arabic: words with tall
+        alef/lam strokes and short words on the same baseline have very different centres.)"""
+        lines = []
+        for b in sorted(boxes, key=lambda b: (b[1] + b[3]) / 2):
+            best, bo = None, 0.0
+            for ln in lines[-6:]:
+                ov = min(ln["y1"], b[3]) - max(ln["y0"], b[1])
+                r = ov / max(1.0, min(b[3] - b[1], ln["y1"] - ln["y0"]))
+                if r > bo:
+                    best, bo = ln, r
+            if best is not None and bo >= 0.5:
+                best["items"].append(b)
+                n = len(best["items"])
+                best["y0"] = (best["y0"] * (n - 1) + b[1]) / n
+                best["y1"] = (best["y1"] * (n - 1) + b[3]) / n
+            else:
+                lines.append({"y0": float(b[1]), "y1": float(b[3]), "items": [b]})
+        lines.sort(key=lambda l: l["y0"])
+        return [(l["items"], round(l["y0"]), round(l["y1"])) for l in lines]
+
+    def _chunks(self, seg):
+        """Split a run of word boxes into pieces whose crop aspect ratio stays within what the model handles."""
+        chunks = [[seg[0]]]
+        for b in seg[1:]:
+            cur = chunks[-1] + [b]
+            u = (min(x[0] for x in cur), min(x[1] for x in cur), max(x[2] for x in cur), max(x[3] for x in cur))
+            if (u[2] - u[0]) / max(1, u[3] - u[1]) > self.CHUNK_ASPECT:
+                chunks.append([b])
+            else:
+                chunks[-1].append(b)
+        return chunks
+
+    def _pass_rec(self, im):
+        """Arabic-script pass: detect word blobs, group them into lines / segments, recognise every segment."""
+        self._passes += 1
+        w, h = im.size
+        boxes = [tuple(int(round(v)) for v in b) for b in self.e.probe(im.tobytes(), w, h) if b[2] - b[0] > 3 and b[3] - b[1] > 3]
+        if not boxes:
+            return {"words": [], "score": 0.0, "q": 0.0, "im": im}
+        med = median(b[3] - b[1] for b in boxes)
+        keep = [b for b in boxes if (b[3] - b[1]) >= 0.45 * med or (b[2] - b[0]) >= 0.8 * med]  # drop lone diacritic dots
+        words, probs = [], []
+        for li, (items, band0, band1) in enumerate(self._rec_lines(keep)):
+            lh = median(b[3] - b[1] for b in items)
+            items.sort(key=lambda b: b[0])
+            segs, edge = [[items[0]]], items[0][2]
+            for b in items[1:]:
+                if b[0] - edge > 1.6 * lh:  # a wide gap: a different cell / column
+                    segs.append([b])
+                else:
+                    segs[-1].append(b)
+                edge = max(edge, b[2])
+            for seg in segs:
+                for chunk in self._chunks(seg):  # very long lines are recognised in pieces (the model degrades past ~7:1)
+                    x0, y0, x1, y1 = (min(b[0] for b in chunk), min(b[1] for b in chunk), max(b[2] for b in chunk), max(b[3] for b in chunk))
+                    sh = y1 - y0
+                    py = round(0.25 * sh)
+                    # crop exactly the chunk (+2 px) and add the horizontal margin as plain background: any real pixels beyond
+                    # the chunk belong to the neighbouring words and would be read as stray letters
+                    cb = (max(0, x0 - 2), max(0, y0 - py), min(w, x1 + 2), min(h, y1 + py))
+                    crop = im.crop(cb)
+                    m = max(2, round(0.3 * sh))
+                    edge = np.asarray(crop)[[0, -1]].reshape(-1, 3)
+                    canvas = Image.new("RGB", (crop.width + 2 * m, crop.height), tuple(int(v) for v in np.median(edge, axis=0)))
+                    canvas.paste(crop, (m, 0))
+                    ws, pr = self.rec.words(canvas, cb[0] - m, band0, band1, self.lang, self.digits, [(b[0], b[2]) for b in sorted(chunk)])  # one vertical band per line
+                    for wd in ws:
+                        wd.line = li
+                    words += ws
+                    probs += pr
+        score = float(sum(probs))
+        return {"words": words, "score": score, "q": score / len(probs) if probs else 0.0, "im": im}
+
     def _pass(self, im):
+        if self.rec:
+            return self._pass_rec(im)
         self._passes += 1
         w, h = im.size
         raw = self.e.run(im.tobytes(), w, h)
@@ -326,17 +425,18 @@ class OCR:
                 break
         return best
 
-    @staticmethod
-    def _confident(p):
+    def _confident(self, p):
         """Real text scores ~2.5+ per token with >90% plausible tokens; upside-down garbage scores ~1.3 at ~75%."""
         n = len(p["words"])
+        if self.rec:  # mean CTC probability of the recognised characters
+            return n >= 3 and p["q"] >= 0.9
         return n >= 3 and p["q"] >= 0.9 and p["score"] / n >= 2.2
 
     def _page(self, im):
         steps = []
         im = normalise(im, self.max_side)
         tall, n, th = self._probe(im)
-        scaled = self._rescale(im, th)
+        scaled = im if self.rec else self._rescale(im, th)  # the Arabic-script crops are resized to the model height anyway
         if scaled.size != im.size:
             steps.append(["resize", list(scaled.size)])
         im = scaled
@@ -357,7 +457,7 @@ class OCR:
         skew = 0.0
         if self.deskew:
             for _ in range(2):  # measure, straighten, re-measure
-                a = estimate_skew(best["words"])
+                a = projection_skew(cur) if self.rec else estimate_skew(best["words"])  # tilted cursive lines are not grouped reliably
                 if a is None:
                     a = projection_skew(cur)
                 if abs(a) < 0.6 or abs(a) > 40:
@@ -369,7 +469,7 @@ class OCR:
                 else:
                     break
         regions = self.layout(cur) if self.layout else None
-        return Result(best["words"], cur, rot, skew, self.fix_numbers, steps, regions=regions, furniture=self.furniture, layout=self.layout.id if self.layout else "", figures=self.figures)
+        return Result(best["words"], cur, rot, skew, self.fix_numbers, steps, regions=regions, furniture=self.furniture, layout=self.layout.id if self.layout else "", figures=self.figures, grids=find_grids(cur))
 
     # ---- cache helpers
     def _key(self, img, page):
@@ -392,13 +492,13 @@ class OCR:
             h.update(f"{img.dtype}{img.shape}".encode() + np.ascontiguousarray(img).tobytes())
         else:
             return None
-        opts = f"{_cache.ENGINE_VERSION}|{_cache.models_id()}|{self.auto_rotate}|{self.deskew}|{self.max_side}|{page}|{self.layout.id if self.layout else '-'}"
+        opts = f"{_cache.ENGINE_VERSION}|{_cache.models_id()}|{self.auto_rotate}|{self.deskew}|{self.max_side}|{page}|{self.layout.id if self.layout else '-'}|{self.lang.code}|{self.rec.id if self.rec else '-'}|{self.digits}"
         h.update(opts.encode())
         return h.hexdigest()
 
     def _restore(self, pg, img):
         """Rebuild a Result from cached words: no neural-network pass, only the (fast) layout step."""
-        words = [Word(t, tuple(b), ln, ink) for t, b, ln, ink in pg["words"]]
+        words = [Word(t, tuple(b), ln, ink, bool(r[0]) if r else False) for t, b, ln, ink, *r in pg["words"]]
         frame, steps, max_side = pg["frame"], pg["steps"], self.max_side
 
         def loader():
@@ -415,7 +515,7 @@ class OCR:
             return im
 
         regions = [Region(role, label, sc, tuple(b)) for role, label, sc, b in pg.get("regions", [])]
-        return Result(words, None, pg["rotation"], pg["skew"], self.fix_numbers, steps, pg["size"], loader, frame, regions, self.furniture, pg.get("layout", ""), self.figures)
+        return Result(words, None, pg["rotation"], pg["skew"], self.fix_numbers, steps, pg["size"], loader, frame, regions, self.furniture, pg.get("layout", ""), self.figures, [Grid(xs, ys) for xs, ys in pg.get("grids", [])])
 
     # ---- public
     def __call__(self, img, page=None, cache=None):
@@ -448,11 +548,38 @@ class OCR:
 
 
 _o = None
+_engines = {}
 _EXT = {"txt": "txt", "md": "md", "json": "json", "csv": "csv"}
 
 
 def _render(r, k, faithful=False):
     return {"txt": lambda: r.text, "md": lambda: r.md(faithful=faithful), "json": lambda: r.json(indent=1), "csv": r.csv}[k]()
+
+
+def _base_dir(img, inputs):
+    """Folder that relative output paths are resolved against: the input folder, or the folder of the input file(s)."""
+    if isinstance(img, (str, os.PathLike)):
+        p = Path(os.fspath(img)).expanduser()
+        if p.is_dir():
+            return p.resolve()
+        if p.exists():
+            return p.resolve().parent
+    files = [Path(os.fspath(i)).expanduser().resolve() for i in inputs if isinstance(i, (str, os.PathLike))]
+    if files:
+        return Path(os.path.commonpath([str(f.parent) for f in files]))
+    return None  # in-memory images: fall back to the current directory
+
+
+def _resolve_out(out, base) -> str | None:
+    """``"./out"``, ``"out/"``, ``"./"`` ... are relative to the input's folder (not the current directory).
+    Absolute paths and ``~`` paths are used as given.  A trailing slash still means "folder"."""
+    if out is None:
+        return None
+    s = os.fspath(out)
+    p = Path(s).expanduser()
+    if not p.is_absolute() and base is not None:
+        p = Path(os.path.normpath(base / p))
+    return str(p) + ("/" if s.endswith(("/", "\\")) else "")
 
 
 def _dest(src, out, k, used, many):
@@ -487,21 +614,24 @@ def _write(r, src, out, k, used, many, faithful=False):
     if k == "csv" and len(r.tables) > 1:  # one file per table
         for i, t in enumerate(r.tables, 1):
             q = p.with_name(f"{p.stem}_table{i}.csv")
-            q.write_text(_csv_text(t), encoding="utf-8-sig")  # BOM so Excel reads UTF-8 (€, accents) correctly
+            ct = _csv_text(t)
+            q.write_text(ct, encoding=_csv_encoding(ct))
             written.append(q)
     else:
-        p.write_text(s, encoding="utf-8-sig" if k == "csv" else "utf-8")
+        p.write_text(s, encoding=_csv_encoding(s) if k == "csv" else "utf-8")
         written.append(p)
     return s, written
 
 
-def run(img, fmt="text", out=None, save=True, ocr=None, faithful=False, cache=None):
+def run(img, fmt="text", out=None, save=True, ocr=None, faithful=False, cache=None, lang=None, digits=None):
     """One-liner.
 
     img   a path, a folder, a glob (``"scans/*.png"``), a list of those, bytes, a PIL image or an array
     fmt   ``"text" | "md" | "json" | "csv"`` or a list of them
     out   folder or file to write to (default: next to the input).  Folders are created.
     faithful  Markdown that keeps your exact line breaks and characters (no re-flowing / escaping)
+    lang  "ar" | "ur" | "sd" | "fa" for right-to-left Arabic-script documents (default: Latin / English)
+    digits  "ascii" converts Arabic-Indic / Persian digits to 0-9
     save  write files (only for path inputs).  Tables: ``x.csv``, or ``x_table1.csv`` ... for several.
 
     Returns the text for one image and one format; a dict ``{path: text}`` for several images,
@@ -519,8 +649,14 @@ def run(img, fmt="text", out=None, save=True, ocr=None, faithful=False, cache=No
     if not inputs:
         raise FileNotFoundError(f"no images found for {img!r}")
     many = len(inputs) > 1
-    o = ocr or _o or OCR()
-    if ocr is None:
+    out = _resolve_out(out, _base_dir(img, inputs))
+    if ocr is not None:
+        o = ocr
+    elif lang is not None or digits is not None:
+        key = (str(lang), digits or "keep")
+        o = _engines.get(key) or _engines.setdefault(key, OCR(lang=lang or "en", digits=digits or "keep"))
+    else:
+        o = _o or OCR()
         _o = o
     used, results = set(), {}
     for src in inputs:

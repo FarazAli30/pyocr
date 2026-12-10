@@ -17,6 +17,8 @@ def main(argv=None):
     a.add_argument("--layout", default="auto", help="layout model: auto (default; used if found), doclaynet, publaynet, cdla, none, or a .rten path")
     a.add_argument("--furniture", default="comment", choices=["comment", "strip", "keep"], help="page headers/footers in Markdown: HTML comment (default), strip, or keep")
     a.add_argument("--figures", default="quote", choices=["quote", "skip"], help="text found inside figures: quote it, or leave only a <!-- figure --> marker")
+    a.add_argument("--lang", default="en", help="en (default) | ar | ur | sd | fa  (right-to-left Arabic-script documents)")
+    a.add_argument("--digits", default="keep", choices=["keep", "ascii"], help="ascii: convert Arabic-Indic / Persian digits to 0-9")
     a.add_argument("--no-rotate", action="store_true", help="do not try to fix 90/180/270 degree rotation")
     a.add_argument("--no-deskew", action="store_true", help="do not straighten tilted pages")
     n = a.parse_args(argv)
@@ -30,7 +32,7 @@ def main(argv=None):
     for f in fmts:
         if f.lower() not in FORMATS:
             a.error(f"unknown format {f!r}")
-    o = OCR(auto_rotate=not n.no_rotate, deskew=not n.no_deskew, layout=None if n.layout.lower() == "none" else n.layout, furniture=n.furniture, figures=n.figures)
+    o = OCR(auto_rotate=not n.no_rotate, deskew=not n.no_deskew, layout=None if n.layout.lower() == "none" else n.layout, furniture=n.furniture, figures=n.figures, lang=n.lang, digits=n.digits)
     if n.draw:
         r = o(n.img[0])
         (r.pages[0] if hasattr(r, "pages") else r).draw(n.draw)

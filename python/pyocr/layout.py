@@ -5,10 +5,14 @@ Pure Python, no model needed (so it is fast to unit-test).  Coordinates are pixe
 """
 from __future__ import annotations
 
+import bisect
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from statistics import median
+
+from .bidi import is_rtl_text, logical_order, word_is_ltr
 
 # --------------------------------------------------------------------------- data
 
@@ -19,6 +23,7 @@ class Word:
     box: tuple
     line: int = -1  # index of the engine's own text line (before our regrouping)
     ink: float = 0.0  # fraction of dark pixels inside the box (bold text has more)
+    rtl: bool = False  # recognised by a right-to-left language model: the line's base direction is RTL
 
     @property
     def h(self):
@@ -56,6 +61,13 @@ class Line:
 
 
 def join_words(ws, h):
+    if any(w.rtl for w in ws) or is_rtl_text(" ".join(w.text for w in ws)):  # right-to-left line: reading order, not left-to-right on the page
+        ws = logical_order(ws)
+        out = [ws[0].text]
+        for a, b in zip(ws, ws[1:]):
+            out.append("  " if max(a.box[0] - b.box[2], b.box[0] - a.box[2]) > 1.25 * h else " ")
+            out.append(b.text)
+        return "".join(out)
     out = [ws[0].text]
     for a, b in zip(ws, ws[1:]):
         out.append("  " if b.box[0] - a.box[2] > 1.25 * h else " ")
@@ -64,6 +76,16 @@ def join_words(ws, h):
 
 
 # --------------------------------------------------------------------------- words
+
+
+def page_is_rtl(words):
+    """True when most words of the page are right-to-left (Arabic, Urdu, Sindhi, Persian, Hebrew ...)."""
+    if words and sum(1 for w in words if w.rtl) >= 0.5 * len(words):
+        return True
+    r = sum(1 for w in words if is_rtl_text(w.text))
+    l = sum(1 for w in words if word_is_ltr(w.text) and any(c.isalpha() for c in w.text))
+    return r > 0 and r >= l
+
 
 
 def split_word(text, box, chars, line=-1):
@@ -206,10 +228,29 @@ def _bands(rows_words, gmin):
     return bands
 
 
-def _build_table(run, strict=True):
+def _merge_complementary(bands, run, h):
+    """A left-aligned header over right-aligned numbers ("Price" ... "70") makes two bands that are never filled in the
+    same row.  Neighbouring bands with that signature are one column."""
+    def occ(b):
+        return [any(b[0] <= w.cx <= b[1] for w in l.words) for l in run]
+
+    i = 0
+    while i < len(bands) - 1:
+        a, b = occ(bands[i]), occ(bands[i + 1])
+        if any(a) and any(b) and not any(x and y for x, y in zip(a, b)) and bands[i + 1][0] - bands[i][1] <= 4 * h:
+            bands[i] = [bands[i][0], bands[i + 1][1]]
+            del bands[i + 1]
+            i = 0
+        else:
+            i += 1
+    return bands
+
+
+def _build_table(run, strict=True, rtl=False):
     """Lines -> Table.  ``strict=False`` is used when a layout model already said "this is a table"."""
     h = median(l.h for l in run)
     bands = _bands([l.words for l in run], max(0.8 * h, 6))
+    bands = _merge_complementary(bands, run, h)
     if len(bands) < 2:
         return None
     rows = []
@@ -218,7 +259,10 @@ def _build_table(run, strict=True):
         for w in l.words:
             k = min(range(len(bands)), key=lambda i: 0 if bands[i][0] <= w.cx <= bands[i][1] else min(abs(w.cx - bands[i][0]), abs(w.cx - bands[i][1])))
             cells[k].append(w)
-        rows.append([" ".join(w.text for w in c) for c in cells])
+        row = [join_words(c, h) if c else "" for c in cells]
+        if rtl:  # right-to-left table: the first column is the rightmost one
+            row.reverse()
+        rows.append(row)
     cols = len(bands)
     if not strict:  # a wrapped cell continues on the next line: first cell empty and the line sits right under the previous one
         merged = [(rows[0], run[0])]
@@ -272,7 +316,109 @@ def fix_numbers(table):
                 r[c] = fixed
 
 
-def find_tables(lines, do_fix_numbers=True):
+
+_DIGIT_FIX = str.maketrans({"O": "0", "o": "0", "Q": "0", "D": "0", "I": "1", "l": "1", "|": "1", "S": "5", "B": "8", "Z": "2", "G": "6"})
+
+
+def _lev(a, b):
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def _subseq(a, b):
+    it = iter(b)
+    return all(ch in it for ch in a)
+
+
+def _log(t, r, c, old, new, kind):
+    t.corrections.append({"row": r, "col": c, "from": old, "to": new, "kind": kind})
+    t.rows[r][c] = new
+
+
+def _fix_id_columns(t):
+    """IDs like P001 / C004: the recogniser reads the zero as the letter O ("PO04").  If a column is clearly made of
+    ``<letters><digits>`` codes, repair cells that only differ by look-alike characters.
+
+    The pattern (prefix, digit count) is the one that explains the MOST cells once look-alikes are translated, so
+    "PO01" is not mistaken for a 2-letter prefix when most cells read "P0xx"."""
+    for c in range(max(len(r) for r in t.rows)):
+        body = [(i, r[c]) for i, r in enumerate(t.rows) if i > 0 and c < len(r) and r[c]]
+        if len(body) < 4:
+            continue
+        cands = {(x[:k].upper(), len(x) - k) for _, x in body for k in (1, 2, 3) if x[:k].isalpha() and len(x) > k}
+
+        def fits(x, P, L):
+            return len(x) == len(P) + L and x[: len(P)].upper() == P and x[len(P):].translate(_DIGIT_FIX).isdigit()
+
+        if not cands:
+            continue
+        scored = [(sum(1 for _, x in body if fits(x, P, L)), -len(P), P, L) for P, L in cands]
+        n, _, P, L = max(scored)
+        if n < max(3, 0.5 * len(body)):
+            continue
+        for i, x in body:
+            if fits(x, P, L):
+                new = P + x[len(P):].translate(_DIGIT_FIX)
+                if new != x:
+                    _log(t, i, c, x, new, "id")
+
+
+def _fix_numeric_columns(t):
+    """In a column that is clearly numbers, "5O" / "l2" are misread digits."""
+    num = re.compile(r"^[\d.,]+$")
+    for c in range(max(len(r) for r in t.rows)):
+        body = [(i, r[c]) for i, r in enumerate(t.rows) if i > 0 and c < len(r) and r[c]]
+        if len(body) < 4 or sum(1 for _, x in body if num.match(x)) < 0.7 * len(body):
+            continue
+        for i, x in body:
+            if not num.match(x):
+                new = x.translate(_DIGIT_FIX)
+                if num.match(new) and sum(ch.isdigit() for ch in x) >= len(x) / 2:
+                    _log(t, i, c, x, new, "digit")
+
+
+def _fix_categories(t):
+    """A column of repeated labels (Category, Size, Gender ...): a rare cell one letter away from another value of the
+    column is a misread ("Medim" -> "Medium").  Skipped for columns of mostly unique values (names, free text)."""
+    for c in range(max(len(r) for r in t.rows)):
+        body = [(i, r[c]) for i, r in enumerate(t.rows) if i > 0 and c < len(r) and r[c]]
+        n = len(body)
+        if n < 5:
+            continue
+        cnt = Counter(x for _, x in body)
+        if len(cnt) > 0.8 * n:
+            continue
+        for i, x in body:
+            if len(x) < 5 or cnt[x] > 1 or any(ch.isdigit() for ch in x):
+                continue
+            best = None
+            for v, k in cnt.items():
+                if v == x or len(v) < 5:
+                    continue
+                d = _lev(x, v)
+                if d <= max(1, len(x) // 6) and (k > cnt[x] or (k == cnt[x] and len(v) > len(x) and _subseq(x, v))):
+                    if best is None or (d, -k) < best[0]:
+                        best = ((d, -k), v)
+            if best:  # counts are updated so a fix can never be undone (or swapped) by a later cell
+                _log(t, i, c, x, best[1], "label")
+                cnt[x] -= 1
+                cnt[best[1]] += 1
+
+
+def repair_table(t):
+    """All value repairs for a table (each change is logged in ``t.corrections``)."""
+    fix_numbers(t)
+    _fix_id_columns(t)
+    _fix_numeric_columns(t)
+    _fix_categories(t)
+
+
+def find_tables(lines, do_fix_numbers=True, rtl=False):
     n = len(lines)
     multi = [len(split_segments(l, 1.25)) >= 2 for l in lines]
     runs, cur = [], []
@@ -301,11 +447,11 @@ def find_tables(lines, do_fix_numbers=True):
     flush()
     tables = []
     for run in runs:
-        t = _build_table([lines[i] for i in run])
+        t = _build_table([lines[i] for i in run], rtl=rtl)
         if t:
             t.line_ids = set(run)
             if do_fix_numbers:
-                fix_numbers(t)
+                repair_table(t)
             tables.append(t)
     return tables
 
@@ -340,20 +486,20 @@ def _groups(items, axis, min_gap):
     return groups
 
 
-def xy_cut(items, H):
-    """Reading order: columns left-to-right, blocks top-to-bottom (recursive XY-cut)."""
+def xy_cut(items, H, rtl=False):
+    """Reading order: columns left-to-right (right-to-left for RTL pages), blocks top-to-bottom (recursive XY-cut)."""
     if len(items) <= 1:
         return list(items)
     cols = _groups(items, 0, 2.0 * H)
     if len(cols) > 1:
-        return [i for g in cols for i in xy_cut(g, H)]
+        return [i for g in (cols[::-1] if rtl else cols) for i in xy_cut(g, H, rtl)]
     rows = _groups(items, 1, 0.5 * H)
     for k in range(1, len(rows)):
         bottom = [i for g in rows[k:] for i in g]
         if len(_groups(bottom, 0, 2.0 * H)) > 1:  # a heading above a multi-column body
             top = [i for g in rows[:k] for i in g]
-            return xy_cut(top, H) + xy_cut(bottom, H)
-    return sorted(items, key=lambda i: (i.box[1], i.box[0]))
+            return xy_cut(top, H, rtl) + xy_cut(bottom, H, rtl)
+    return sorted(items, key=lambda i: (i.box[1], -i.box[0] if rtl else i.box[0]))
 
 
 # --------------------------------------------------------------------------- paragraphs / blocks
@@ -391,14 +537,17 @@ class Block:
     role: str = ""  # layout role: caption | footnote | formula | page_header | page_footer | figure ...
 
 
-def _reflow(lines, H, right=None):
+def _reflow(lines, H, right=None, rtl=False):
     """Join the lines of a paragraph: soft-wrapped lines are merged, real line breaks are kept.
 
     ``right`` is the right margin of the text column; a line that stops well short of it ended on purpose."""
-    right = max([l.box[2] for l in lines] + ([right] if right else []))
+    if rtl:  # RTL lines start at the right margin and wrap at the LEFT one
+        left = min([l.box[0] for l in lines] + ([right] if right else []))
+    else:
+        right = max([l.box[2] for l in lines] + ([right] if right else []))
     out, cur = [], lines[0].text
     for prev, nxt in zip(lines, lines[1:]):
-        full = prev.box[2] >= right - 2.5 * H
+        full = prev.box[0] <= left + 2.5 * H if rtl else prev.box[2] >= right - 2.5 * H
         if full and not is_kv(prev.text) and not is_kv(nxt.text):
             if cur.endswith("-") and len(cur) > 1 and cur[-2].isalpha() and nxt.text[:1].islower():
                 cur = cur[:-1] + nxt.text  # de-hyphenate "inter-" "national"
@@ -457,12 +606,15 @@ def _infer_bullets(blocks, items):
     return blocks
 
 
-def build_blocks(items, body_h, body_ink=0.0):
+def build_blocks(items, body_h, body_ink=0.0, rtl=False):
     """Ordered items -> headings / paragraphs / lists / tables."""
     blocks, cur, prev = [], None, None
     longs = [(i.box[0], i.box[2]) for i in items if i.kind == "line" and len(i.words) >= 5]
 
-    def margin(x0, H):
+    def margin(x0, H, x1=None):
+        if rtl:  # the margin that matters is the left one; lines are aligned on the right edge x1
+            r = [a for a, b in longs if abs(b - x1) < 4 * H]
+            return min(r) if r else None
         r = [b for a, b in longs if abs(a - x0) < 4 * H]
         return max(r) if r else None
 
@@ -488,7 +640,7 @@ def build_blocks(items, body_h, body_ink=0.0):
             pitch = (it.box[1] + it.box[3]) / 2 - (prev.box[1] + prev.box[3]) / 2
             # descenders make line heights jitter by ~30%; real size changes (headings) are bigger
             same_size = max(prev.h, it.h) / max(1.0, min(prev.h, it.h)) <= 1.6 and (prev.h >= 1.4 * body_h) == (it.h >= 1.4 * body_h)
-            indent = it.box[0] - cur.lines[0].box[0]
+            indent = (cur.lines[0].box[2] - it.box[2]) if rtl else (it.box[0] - cur.lines[0].box[0])
             cont = 0 < pitch <= 2.2 * ref and same_size and indent <= 1.2 * ref and mk is None
             if cont and is_kv(txt) != is_kv(prev.text) and cur.kind != "list":
                 cont = False  # a "Key: value" line never merges with prose
@@ -533,10 +685,11 @@ def build_blocks(items, body_h, body_ink=0.0):
             b.ordered = list_marker(b.lines[0].text)[0] == "ordered"
             b.text = "\n".join(b.items)
         else:
-            b.text = "\n".join(_reflow(b.lines, max(l.h for l in b.lines), margin(b.lines[0].box[0], b.lines[0].h)))
+            b.text = "\n".join(_reflow(b.lines, max(l.h for l in b.lines), margin(b.lines[0].box[0], b.lines[0].h, b.lines[0].box[2]), rtl))
         out.append(b)
 
-    out = _infer_bullets(out, items)
+    if not rtl:  # bullet glyphs sit on the right in RTL text, so the indent trick does not apply
+        out = _infer_bullets(out, items)
 
     # merge consecutive list items into one list; demote "maybe" bullets that stand alone
     merged = []
@@ -616,20 +769,22 @@ def _join_lines(lines):
     return out
 
 
-def _text_blocks(lines, body_h, role, right=None):
+def _text_blocks(lines, body_h, role, right=None, rtl=False):
     out = []
     for para in _split_paragraphs(lines, body_h):
         H = max(l.h for l in para)
-        out.append(Block("paragraph", lines=para, text="\n".join(_reflow(para, H, right)), box=union(l.box for l in para), fixed=True, role=role))
+        out.append(Block("paragraph", lines=para, text="\n".join(_reflow(para, H, right, rtl)), box=union(l.box for l in para), fixed=True, role=role))
     return out
 
 
-def region_blocks(role, words, region, body_h, fix, right=None):
+def region_blocks(role, words, region, body_h, fix, right=None, rtl=False):
     """One layout region + the words in it -> ready-made blocks (fixed=True)."""
     if not words:
         return [Block("figure", box=region.box, fixed=True, role="figure")] if role == "figure" else []
     lines = _item_lines(words)
     box = union(l.box for l in lines)
+    if role == "figure" and len(words) >= 8 and len(lines) >= 2 and len(words) / len(lines) >= 3:
+        role = "text"  # a "figure" full of prose lines is text the detector was unsure about (chart labels are short)
     mk = dict(fixed=True, role=role)
     if role == "figure":
         return [Block("figure", lines=lines, text="\n".join(l.text for l in lines), box=region.box, **mk)]
@@ -641,14 +796,14 @@ def region_blocks(role, words, region, body_h, fix, right=None):
         t = None
         if len(idx) >= 2:
             lo, hi = idx[0], idx[-1]
-            t = _build_table(rows_l[lo:hi + 1], strict=False)  # columns come from the tabular rows only
+            t = _build_table(rows_l[lo:hi + 1], strict=False, rtl=rtl)  # columns come from the tabular rows only
         if t:
             if fix:
-                fix_numbers(t)
+                repair_table(t)
             # a title / note inside the table box is a caption, not a table row
             conv = lambda ls: [Item(l.box, "line", l.words, l.h) for l in ls]
-            before = _text_blocks(conv(rows_l[:lo]), body_h, "caption") if lo else []
-            after = _text_blocks(conv(rows_l[hi + 1:]), body_h, "caption") if hi + 1 < len(rows_l) else []
+            before = _text_blocks(conv(rows_l[:lo]), body_h, "caption", None, rtl) if lo else []
+            after = _text_blocks(conv(rows_l[hi + 1:]), body_h, "caption", None, rtl) if hi + 1 < len(rows_l) else []
             tb = Block("table", table=t, box=t.box, text="\n".join("\t".join(r) for r in t.rows), **mk)
             return before + [tb] + after
         role = "text"  # not tabular after all: treat as prose
@@ -656,7 +811,7 @@ def region_blocks(role, words, region, body_h, fix, right=None):
     if role in ("title", "section_header"):
         htxt = " ".join(l.text for l in lines)
         if role == "section_header" and (is_kv(htxt) or len(htxt) > 160):  # a form line / a paragraph, not a heading
-            return _text_blocks(lines, body_h, "text", right)
+            return _text_blocks(lines, body_h, "text", right, rtl)
         ratio = median(w.h for l in lines for w in l.words) / body_h
         level = 1 if role == "title" else (1 if ratio >= 1.7 else 2 if ratio >= 1.3 else 3)
         return [Block("heading", lines=lines, level=level, text=" ".join(l.text for l in lines), box=box, **mk)]
@@ -682,37 +837,117 @@ def region_blocks(role, words, region, body_h, fix, right=None):
                 t = m[2]
             items.append(t)
         return [Block("list", lines=lines, items=items, ordered=ordered, text="\n".join(items), box=box, **mk)]
-    return _text_blocks(lines, body_h, role, right)  # text / caption / footnote / formula
+    return _text_blocks(lines, body_h, role, right, rtl)  # text / caption / footnote / formula
 
 
-def analyse(words, do_fix_numbers=True, regions=None):
-    """words (+ optional layout regions) -> (blocks in reading order, tables in reading order).
+def _seq_letters(cells):
+    cs = [c for c in cells if c]
+    return len(cs) >= 3 and all(re.fullmatch(r"[A-Z]{1,2}", c) for c in cs) and sum(1 for a, b in zip(cs, cs[1:]) if len(a) == len(b) == 1 and ord(b) - ord(a) == 1) >= 0.6 * (len(cs) - 1)
 
-    With regions, every region becomes a block according to its class (heading / list / table / paragraph / figure / page
-    header...).  Lines the layout model did not cover are still handled by the rule-based path."""
+
+def _seq_numbers(cells):
+    cs = [c for c in cells if c]
+    if len(cs) < 3 or not all(re.fullmatch(r"\d{1,5}", c) for c in cs):
+        return False
+    v = [int(c) for c in cs]
+    return sum(1 for a, b in zip(v, v[1:]) if b == a + 1) >= 0.6 * (len(v) - 1)
+
+
+def clean_grid_rows(rows):
+    """Drop empty rows / columns and spreadsheet chrome (the ``A B C D`` header row and the ``1 2 3`` index column)."""
+    for _ in range(2):
+        rows = [r for r in rows if any(r)]
+        if not rows:
+            return rows
+        keep = [c for c in range(len(rows[0])) if any(r[c] for r in rows)]
+        rows = [[r[c] for c in keep] for r in rows]
+        if rows and _seq_letters(rows[0]):
+            rows = rows[1:]
+        if rows and len(rows[0]) > 1 and _seq_numbers([r[0] for r in rows]):
+            rows = [r[1:] for r in rows]
+    return rows
+
+
+def grid_blocks(words, grids, fix, rtl=False):
+    """Ruled tables found from the pixels: every word inside a grid goes to the exact cell its centre lies in.
+
+    Also removes the spreadsheet chrome next to the grid (the ``A B C`` letters above, the ``1 2 3`` numbers to the left)."""
+    blocks, rest = [], list(words)
+    for gr in grids:
+        x0, y0, x1, y1 = gr.box
+        pitch = median([b - a for a, b in zip(gr.ys, gr.ys[1:])])
+        inside = [w for w in rest if x0 <= w.cx <= x1 and y0 <= w.cy <= y1]
+        ids = {id(w) for w in inside}
+        cells = [[[] for _ in range(len(gr.xs) - 1)] for _ in range(len(gr.ys) - 1)]
+        for w in inside:
+            ci = min(max(bisect.bisect_right(gr.xs, w.cx) - 1, 0), len(gr.xs) - 2)
+            ri = min(max(bisect.bisect_right(gr.ys, w.cy) - 1, 0), len(gr.ys) - 2)
+            cells[ri][ci].append(w)
+        rows = [[" ".join(l.text for l in group_lines(c)) if c else "" for c in r] for r in cells]
+        if rtl:
+            rows = [r[::-1] for r in rows]
+        rows = clean_grid_rows(rows)
+        # chrome just outside the lattice: column letters above, row numbers to the left
+        above = [w for w in rest if id(w) not in ids and x0 <= w.cx <= x1 and y0 - 1.3 * pitch <= w.cy < y0 and re.fullmatch(r"[A-Z]{1,2}", w.text)]
+        left = [w for w in rest if id(w) not in ids and y0 <= w.cy <= y1 and x0 - max(60, 2 * (gr.xs[1] - gr.xs[0]) / 3) <= w.cx < x0 and re.fullmatch(r"\d{1,5}", w.text)]
+        if len(above) >= 3:
+            ids |= {id(w) for w in above}
+        if len(left) >= 3:
+            ids |= {id(w) for w in left}
+        rest = [w for w in rest if id(w) not in ids]
+        if len(rows) < 2 or len(rows[0]) < 2:
+            rest += inside  # not a real table after cleaning: give the words back
+            continue
+        t = Table(rows, gr.box)
+        if fix:
+            repair_table(t)
+        blocks.append(Block("table", table=t, box=gr.box, text="\n".join("\t".join(r) for r in t.rows), fixed=True, role="table"))
+    return blocks, rest
+
+
+def analyse(words, do_fix_numbers=True, regions=None, grids=None, size=None):
+    """words (+ optional layout regions / pixel grids) -> (blocks in reading order, tables in reading order).
+
+    * grids: ruled tables read from the pixels (exact cells) - they take precedence over everything else;
+    * regions: every region becomes a block according to its class (heading / list / table / paragraph / figure / page header...);
+    * lines nothing covers are still handled by the rule-based path."""
     if not words:
         return [], []
     body_h = median(w.h for w in words)
     body_ink = median(w.ink for w in words)
+    rtl = page_is_rtl(words)
     items, rest = [], words
-    if regions:
-        per, rest = assign_regions(words, regions)
+    screenshot = False
+    if grids:
+        gblocks, rest = grid_blocks(words, grids, do_fix_numbers, rtl)
+        for b in gblocks:
+            items.append(Item(b.box, "block", block=b))
+        if gblocks and size:
+            area = sum((b.box[2] - b.box[0]) * (b.box[3] - b.box[1]) for b in gblocks)
+            screenshot = area >= 0.15 * size[0] * size[1]  # a window dominated by a grid: the rest is app chrome, not tables
+        if regions:  # a layout "table" box over a grid we already read is redundant
+            regions = [r for r in regions if not (r.role == "table" and any(_inside(b.box, r.box) >= 0.3 for b in gblocks))]
+    if regions and rest:
+        per, rest = assign_regions(rest, regions)
         prose = [g.box for g in regions if g.role in ("text", "list_item", "caption", "footnote")]
 
         def column_right(box):
             """Right margin of the text column this region sits in (from neighbouring prose regions): a line that stops
             well short of it ended on purpose.  Without it, a tight box around a few short lines would look 'full'."""
             w = box[2] - box[0]
-            r = [b[2] for b in prose if min(box[2], b[2]) - max(box[0], b[0]) >= 0.5 * w]
-            return max(r) if r else None
+            near = [b for b in prose if min(box[2], b[2]) - max(box[0], b[0]) >= 0.5 * w]
+            if rtl:  # RTL lines wrap at the left margin
+                return min(b[0] for b in near) if near else None
+            return max(b[2] for b in near) if near else None
 
         for r, ws in zip(regions, per):
-            for b in region_blocks(r.role, ws, r, body_h, do_fix_numbers, column_right(r.box)):
+            role = "text" if screenshot and r.role == "table" else r.role  # app chrome that looks tabular stays text
+            for b in region_blocks(role, ws, r, body_h, do_fix_numbers, column_right(r.box), rtl):
                 items.append(Item(b.box, "block", block=b))
     if rest:
         lines = group_lines(rest)
         used = set()
-        found = find_tables(lines, do_fix_numbers)
+        found = [] if screenshot else find_tables(lines, do_fix_numbers, rtl)
         for t in found:
             used |= t.line_ids
         for i, l in enumerate(lines):
@@ -723,7 +958,7 @@ def analyse(words, do_fix_numbers=True, regions=None):
         for t in found:
             items.append(Item(t.box, "table", table=t))
     H = median(l.h for l in group_lines(words))
-    blocks = build_blocks(xy_cut(items, H), body_h, body_ink)
+    blocks = build_blocks(xy_cut(items, H, rtl), body_h, body_ink, rtl)
     return blocks, [b.table for b in blocks if b.kind == "table"]
 
 
