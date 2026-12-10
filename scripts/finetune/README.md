@@ -16,7 +16,7 @@ rare letters.  Freezing it and caching its features makes training ~18x cheaper 
 | 3 | `merge.py` | combine datasets |
 | 4 | `train.py` | CTC fine-tune of the tail (0.33 M params); `INIT=... DATA=... VAL=... python train.py EPOCHS BUDGET_SECONDS LR` |
 | 5 | `export.py` | PyTorch -> ONNX (dynamic width/batch) -> `rten-convert`; verify decode equality vs onnxruntime |
-| 6 | `mk_test.py`, `eval_test.py` | held-out sentences in seen and never-seen fonts, base vs tuned CER |
+| 6 | `make_heldout.py`, `evaluate_heldout.py` | held-out sentences in seen and never-seen fonts, base vs tuned CER |
 
 Needs: `torch`, `onnx`, `onnx2torch`, `onnxruntime`, `fonttools`, Pillow **with libraqm** (Arabic shaping) and the fonts.
 Held-out evaluation uses sentences that never appear in training and fonts (DejaVu Sans, Mirza) that were never trained on.

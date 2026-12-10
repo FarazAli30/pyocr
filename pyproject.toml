@@ -15,3 +15,5 @@ python-source="python"
 module-name="pyocr._core"
 [project.optional-dependencies]
 test=["pytest"]
+[tool.pytest.ini_options]
+testpaths=["tests"]
